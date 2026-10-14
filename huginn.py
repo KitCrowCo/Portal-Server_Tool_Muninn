@@ -27,6 +27,7 @@ CHARTER = """# Huginn charter
 - Captures: suggest the thread a capture belongs to, and the next step it implies when it clearly implies one (with its date when it has one).
 - Next steps with a date or a pin: say how much each matters (high / some / low) and why, in one line. My own ratings win.
 - Pads are my scratch space. Move a block to a thread when it is a self-contained item (a task, an idea, a draft, a decision) that belongs with that thread.
+- Move a block to the wiki when it is permanent information (setup and how-to, reference, records, story material): the page it belongs on from the list, or a new page next to related ones.
 - Delete only exact duplicates, or text marked done or obsolete. When unsure, leave it.
 - Reduce only long blocks that repeat themselves; keep every fact, name, number and date.
 - Thread cards: fold new captures into the card; keep everything still true; never invent.
@@ -43,7 +44,7 @@ def config() -> dict: return {**_DEFAULTS, **(json.loads(CFG_PATH.read_text(enco
 def save_config(**kw): CFG_PATH.write_text(json.dumps({**config(), **kw}, indent=1), encoding="utf-8")
 def charter(user: str) -> str: return (MN._udir(user) / "huginn_charter.md").read_text(encoding="utf-8") if (MN._udir(user) / "huginn_charter.md").exists() else CHARTER
 def save_charter(user: str, text: str): (MN._udir(user) / "huginn_charter.md").write_text(text, encoding="utf-8")
-def _state(user: str) -> dict: return {"pads": {}, "triaged": [], "cards": {}, "judged": [], "surveys": [], "mooted": [], **(json.loads((MN._udir(user) / "huginn_state.json").read_text(encoding="utf-8")) if (MN._udir(user) / "huginn_state.json").exists() else {})}
+def _state(user: str) -> dict: return {"pads": {}, "triaged": [], "cards": {}, "judged": [], "surveys": [], "mooted": [], "places": [], **(json.loads((MN._udir(user) / "huginn_state.json").read_text(encoding="utf-8")) if (MN._udir(user) / "huginn_state.json").exists() else {})}
 def _state_put(user: str, st: dict): (MN._udir(user) / "huginn_state.json").write_text(json.dumps(st, indent=1), encoding="utf-8")
 
 def _state_patch(user: str, key: str, fn):
@@ -159,7 +160,7 @@ high = a real consequence soon (money, a person waiting, a deadline, health); so
     log(user, "signals", items=len(items), judged=made, raw=reply[:2000] if not made else "")
     return made
 
-# --- Pads: move / delete / reduce proposals ---
+# --- Pads: move / delete / reduce / wiki proposals ---
 
 _PAD_SYS = "You help a person reduce a scratch pad without losing anything they need. You propose changes to blocks of the pad; you never rewrite the whole pad. You answer with a JSON list only, no other text."
 
@@ -167,22 +168,30 @@ def _history_text(notes: list) -> str:
     rows = [f"""- note from {r["author"]}: {r["text"]}""" if r["kind"] == "note" else f"""- earlier proposal ({r["action"]}{" to " + r["target"] if r.get("target") else ""}) - {r["status"]}{": " + r["reply"] if r.get("reply") else ""}\n  block: {r["block"][:300]!r}""" for r in notes]
     return "\n".join(rows[-30:]) or "(none)"
 
-def _valid(p: dict, text: str, notes: list) -> bool:
-    block, act = str(p.get("block", "")), p.get("action")
-    if act not in ("move", "delete", "reduce") or len(block.strip()) < 3 or text.count(block) != 1: return False
+def save_places(user: str, pages: list):
+    """The wiki pages this login may add to, as last seen by the Muninn module (the background pass has no login to ask the wiki with)."""
+    if _state(user)["places"] != pages: _state_patch(user, "places", lambda v: pages)
+
+def _places_text(user: str) -> str: return "\n".join(_state(user)["places"][:400]) or "(no pages yet)"
+
+def _valid(p: dict, text: str, notes: list, wiki: bool = False) -> bool:
+    block, act, target = str(p.get("block", "")), p.get("action"), str(p.get("target", "")).strip()
+    if act == "wiki" and not (wiki and target.endswith(".md") and ".." not in target.split("/") and not target.startswith("/")): return False
+    if act not in ("move", "delete", "reduce", "wiki") or len(block.strip()) < 3 or text.count(block) != 1: return False
     if any(r["kind"] == "proposal" and r["block"] == block and r["status"] in ("pending", "declined") for r in notes): return False
     if act == "move" and not str(p.get("target", "")).strip(): return False
     return not (act == "reduce" and not (0 < len(str(p.get("replacement", "")).strip()) < len(block)))
 
 async def review_pad(user: str, m: dict) -> int:
-    cfg, text, notes = config(), MN.pad_text(user, m["id"]), MN.pad_notes(user, m["id"])
+    cfg, text, notes, wiki = config(), MN.pad_text(user, m["id"]), MN.pad_notes(user, m["id"]), "wiki" in MN.ENV["services"]
     if not text.strip(): return 0
-    reply = await _llm(_PAD_SYS, f"""{charter(user)}\n\nThreads (slug: title):\n{_threads_text(user)}\n\nWhat has happened with this pad before (notes, earlier proposals and the person's answers - respect them):\n{_history_text(notes)}\n\nPad "{m["title"]}":\n<<<\n{text[:int(cfg["max_pad_chars"])]}\n>>>
-\nReturn a JSON list of at most {cfg["max_proposals"]} proposals, clearest first: {{"action": "move" | "delete" | "reduce", "block": "<exact text copied from the pad, character for character, including line breaks>", "target": "<thread slug for move; optional for reduce>", "replacement": "<shorter text, reduce only>", "reason": "<few words>"}}.
+    places = f"""\n\nWiki pages (path) - for permanent information:\n{_places_text(user)}""" if wiki else ""
+    reply = await _llm(_PAD_SYS, f"""{charter(user)}\n\nThreads (slug: title):\n{_threads_text(user)}{places}\n\nWhat has happened with this pad before (notes, earlier proposals and the person's answers - respect them):\n{_history_text(notes)}\n\nPad "{m["title"]}":\n<<<\n{text[:int(cfg["max_pad_chars"])]}\n>>>
+\nReturn a JSON list of at most {cfg["max_proposals"]} proposals, clearest first: {{"action": "move" | "delete" | "reduce"{' | "wiki"' if wiki else ""}, "block": "<exact text copied from the pad, character for character, including line breaks>", "target": "<thread slug for move; optional for reduce{'; wiki page path for wiki (one from the list, or a new path ending .md next to related pages)' if wiki else ''}>", "replacement": "<shorter text, reduce only>", "reason": "<few words>"}}.
 "block" must appear exactly once in the pad. Return [] when nothing should change.""")
     made = 0
     for p in _json_list(reply):
-        if made < int(cfg["max_proposals"]) and _valid(p, text, notes):
+        if made < int(cfg["max_proposals"]) and _valid(p, text, notes, wiki):
             MN.pad_propose(user, m["id"], p["action"], p["block"], target=str(p.get("target", "")), replacement=str(p.get("replacement", "")), reason=str(p.get("reason", ""))[:200]); made += 1
     log(user, "pad_review", pad=m["id"], title=m["title"], proposals=made, raw=reply[:2000] if not made else "")
     return made

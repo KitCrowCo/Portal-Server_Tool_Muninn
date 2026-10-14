@@ -438,22 +438,25 @@ def pad_note(user: str, pid: str, text: str, author: str = "user") -> dict:
 def pad_propose(user: str, pid: str, action: str, block: str, target: str = "", replacement: str = "", reason: str = "", author: str = "huginn") -> dict:
     """A proposed change to one block of a pad, applied only when accepted:
     move - the block becomes a capture on thread `target` and leaves the pad; delete - the block leaves the pad;
-    reduce - the block is replaced by `replacement` (the original goes to thread `target` as a capture when one is given)."""
-    if action not in ("move", "delete", "reduce"): raise ValueError(f"unknown proposal {action}")
-    r = {"id": _new_id(), "t": _now(), "kind": "proposal", "author": author, "action": action, "block": block, "target": slug(target) if target else "", "replacement": replacement, "reason": reason, "status": "pending"}
+    reduce - the block is replaced by `replacement` (the original goes to thread `target` as a capture when one is given);
+    wiki - the block is added to the wiki page `target` (a path such as Home/Setup.md) and leaves the pad."""
+    if action not in ("move", "delete", "reduce", "wiki"): raise ValueError(f"unknown proposal {action}")
+    r = {"id": _new_id(), "t": _now(), "kind": "proposal", "author": author, "action": action, "block": block, "target": (target.strip() if action == "wiki" else slug(target)) if target else "", "replacement": replacement, "reason": reason, "status": "pending"}
     _append(_pad_p(user, pid, ".notes.jsonl"), r)
     return r
 
-def pad_answer(user: str, pid: str, prop_id: str, accept: bool, reply: str = "", author: str = "user") -> str:
+def pad_answer(user: str, pid: str, prop_id: str, accept: bool, reply: str = "", author: str = "user", deliver=None) -> str:
     """Accept (apply the change - the pad's history keeps the version before it) or decline with a reply the assistant reads next time.
-    A block that no longer appears exactly once in the pad is not applied; the proposal is marked stale."""
+    A block that no longer appears exactly once in the pad is not applied; the proposal is marked stale.
+    deliver(proposal) puts a wiki block in its place before the pad changes; when it raises, nothing changes and the proposal stays pending."""
     p = next((r for r in pad_notes(user, pid) if r["id"] == prop_id and r["kind"] == "proposal"), None)
     if not p or p["status"] != "pending": raise ValueError("no pending proposal with that id")
     with _LOCKS[user]:
         text, meta, status = pad_text(user, pid), _pad_meta(user, pid), "declined"
         if accept and text.count(p["block"]) != 1: status = "stale"
         elif accept:
-            if p["target"] and p["action"] != "delete": capture(user, p["block"], source=f"""pad:{pid}""", threads=[p["target"]], author=author)
+            if p["action"] == "wiki": deliver(p)
+            if p["target"] and p["action"] in ("move", "reduce"): capture(user, p["block"], source=f"""pad:{pid}""", threads=[p["target"]], author=author)
             _snapshot(user, pid)
             _pad_p(user, pid, ".txt").write_text(text.replace(p["block"], p["replacement"] if p["action"] == "reduce" else "", 1), encoding="utf-8")
             meta.update(updated=_now(), version=meta["version"] + 1, editor="")

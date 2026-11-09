@@ -2,7 +2,7 @@
 """
 Huginn - the assistant that works through Muninn. It only proposes: a thread and/or a next step for a capture, move / delete / reduce for pad blocks, updated thread cards, and old captures that no longer matter (listed in Reduce).
 Nothing changes until the person accepts; declined proposals and their replies are read back on the next pass, so it learns what to leave alone.
-Configuration (data/muninn/huginn.json): the chat connection and model (the AI Manager's own fields, as in any pipeline node), how often it runs, and which logins have switched it on.
+Configuration (data/_tools/muninn/huginn.json): the chat connection and model (the AI Manager's own fields, as in any pipeline node), how often it runs, and which logins have switched it on.
 Per login: huginn_charter.md (what it may do, read at every pass - the person edits it), huginn_state.json (what it has already looked at), huginn_log.jsonl (every pass and what it produced).
 Runs as one background task in the portal process, a pass every interval_min; Run now starts a pass at once. A pass handles one login at a time and one model call at a time.
 Surveys (off until an admin sets a daily cap and the agent settings, and the login switches them on): for threads that went quiet, Huginn queues read-only agent runs through the agent module's "agent" service;
@@ -13,7 +13,7 @@ from pathlib import Path
 from datetime import datetime, timedelta
 from tools.muninn import muninn as MN
 
-CFG_PATH = Path("./data/muninn/huginn.json")
+CFG_PATH = Path("./data/_tools/muninn/huginn.json")
 _DEFAULTS = {"enabled": False, "conn_id": "", "model": "", "num_ctx": 16384, "temperature": 0.2, "interval_min": 30, "users": [], "max_pad_chars": 12000, "max_proposals": 4, "quiet_min": 10, "max_cards": 3, "max_card_chars": 8000, "survey_cap": 0, "stall_days": 7, "survey_gap_days": 14, "survey_users": [], "survey_settings": None, "moot_days": 30}
 _TASK = None
 _RUNNING = set()

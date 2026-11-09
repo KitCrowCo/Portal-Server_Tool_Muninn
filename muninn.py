@@ -2,7 +2,7 @@
 """
 Muninn - memory service. Per login: a raw capture pile (L0, append-only), curated thread pages (L1, Markdown), and a journal of every write.
 Other tools and modules call capture() / entries() / threads() / page() / save_page() / search(); the Muninn module is the UI over the same functions.
-Storage: data/muninn/users/<username>/
+Storage: data/_tools/muninn/users/<username>/
   inbox.jsonl    L0 - one capture per line; rewritten only when you destroy, seal or restore captures (life cycle)
   edits.jsonl    later changes to captures (thread links; next steps added, done, pinned, dated, parked), folded in when read - the captures themselves stay as written
   pages/<slug>.md          L1 - one page per thread: a small front-matter block, then the card text you curate
@@ -32,7 +32,7 @@ from fastapi.responses import HTMLResponse, RedirectResponse
 TOOL_META = {"label": "Muninn", "icon": "&#x1F426;", "description": "Memory service: capture, thread pages, journal"}
 router = APIRouter()
 ENV = {}
-DATA_DIR = Path("./data/muninn/users")   # under users/ so no username can land in data/muninn/static, which the loader serves publicly
+DATA_DIR = Path("./data/_tools/muninn/users")   # under users/ so no username can land in data/_tools/muninn/static, which the loader serves publicly
 _LOCKS = defaultdict(threading.RLock)   # re-entrant: applying a proposal captures to a thread while holding the pad's lock
 _TAG = re.compile(r"(?<![\w&])#([A-Za-z0-9][\w-]*)")   # (?<!&) keeps HTML entities such as &#x2713; from reading as tags
 _TRIED = re.compile(r"^(?:tried|nope)\s*:\s*", re.I)

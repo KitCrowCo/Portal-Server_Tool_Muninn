@@ -41,6 +41,7 @@ _CMD = re.compile(r"^@([A-Za-z][\w-]*)(?:\s+(.*))?$")
 def init_module(env: dict):
     ENV.update(env)
     DATA_DIR.mkdir(parents=True, exist_ok=True)
+    projects.init()
     if "register_bridge_slot" in ENV: ENV["register_bridge_slot"]("muninn", bridge_slot)
 
 # --- Files ---
@@ -715,3 +716,4 @@ async def share_route(request: Request, title: str = Form(""), text: str = Form(
     return HTMLResponse(f"""<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="refresh" content="2;url=/"><body style="font-family:sans-serif;background:#020408;color:#ddd;padding:2rem">{_saved_note(e)} - back to the portal in a moment. <a href="/" style="color:#00d4ff">Go now</a></body>""")
 
 from tools.muninn import huginn   # the assistant (Huginn) works through the functions above; imported last because it imports this module
+from tools.muninn import projects   # shared projects (state, issues, decisions as files, read through masks)

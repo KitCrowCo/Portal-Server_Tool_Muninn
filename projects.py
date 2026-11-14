@@ -4,6 +4,7 @@ A project is a folder under data/_tools/muninn/projects/<slug>/ - typically the 
                   who: a portal user name, or "agent:<profile>" for an AI (a local model's profile, "agent:claude" for an outside one). The owner sees and changes everything; anyone else sees only what a mask gives them.
   <any>.md / .json      the project's files, in whatever folders it has (context/, data/, claude/ ...)
   data/...        files laid out as the portal's own data/ - "put in place" copies one to the same path in the portal (never over an existing file without asking)
+  An AI works on a project through the Aviary step "project" (step(), CALLS) as agent:<profile> on behalf of the run's starter: both have to be allowed.
   .muninn/history/<file>/<n>   every earlier version of a file changed here; .muninn/proposals.jsonl what an AI proposed and the answer; .muninn/journal.jsonl who changed what, when
 Issues are the rows of a Markdown table whose first column is an id (I-nn) and that has a Status column: they are read and their status changed in place, so the file stays the one source.
 Export gives a zip of what one mask sees; import takes such a zip back, writing only what the importer may write, each replaced file kept first."""
@@ -24,13 +25,18 @@ def init():
 def _meta(slug: str) -> dict: return json.loads(p.read_text()) if (p := ROOT / slug / "_project.json").exists() else {"name": slug, "about": "", "owner": "", "masks": {}}
 def _dir(slug: str) -> Path: return ROOT / MN.slug(slug)
 
-def _may(slug: str, who: str, what: str, rel: str) -> bool:
-    """Whether who may read or write one file of the project. The owner (and anyone, while a project names no owner) may do everything."""
+def _name(who) -> str: return " for ".join(who) if isinstance(who, tuple) else who
+
+def _may(slug: str, who, what: str, rel: str) -> bool:
+    """Whether who may read or write one file of the project. The owner (and anyone, while a project names no owner) may do everything. who may be a tuple (an AI working for a person): every one of them has to be allowed, so the AI never does more than its own mask or than the person may."""
+    if isinstance(who, tuple): return all(_may(slug, w, what, rel) for w in who)
     m = _meta(slug)
     if not m.get("owner") or who == m["owner"]: return True
     return any(fnmatch.fnmatch(rel, g) for g in (m.get("masks", {}).get(who, {}).get(what) or []))
 
-def how(slug: str, who: str) -> str: return "direct" if not _meta(slug).get("owner") or who == _meta(slug)["owner"] else _meta(slug).get("masks", {}).get(who, {}).get("how", "propose")
+def how(slug: str, who) -> str:
+    if isinstance(who, tuple): return "direct" if all(how(slug, w) == "direct" for w in who) else "propose"
+    return "direct" if not _meta(slug).get("owner") or who == _meta(slug)["owner"] else _meta(slug).get("masks", {}).get(who, {}).get("how", "propose")
 
 def projects(who: str) -> list:
     """The projects who sees anything of: {slug, name, about, owner, files (count seen)}."""
@@ -73,11 +79,12 @@ def _write(slug: str, rel: str, text: str, author: str):
 
 def save(slug: str, rel: str, text: str, who: str, why: str = "") -> dict:
     """A file changed by who: written when who may write it directly, kept as a proposal when who may only propose. Answers what happened."""
-    if not _may(slug, who, "write", rel): raise PermissionError(f"{who} may not change {rel}")
+    if not _may(slug, who, "write", rel): raise PermissionError(f"{_name(who)} may not change {rel}")
+    if rel == "_project.json" and _meta(slug).get("owner") and who != _meta(slug)["owner"]: raise PermissionError("only the project's owner changes who may see and change what (_project.json)")
     if how(slug, who) == "direct":
-        _write(slug, rel, text, who)
+        _write(slug, rel, text, _name(who))
         return {"done": "written"}
-    rec = {"id": MN._new_id(), "t": MN._now(), "file": rel, "text": text, "why": why, "by": who, "status": "pending"}
+    rec = {"id": MN._new_id(), "t": MN._now(), "file": rel, "text": text, "why": why, "by": _name(who), "status": "pending"}
     (_dir(slug) / ".muninn").mkdir(exist_ok=True)
     with open(_dir(slug) / ".muninn" / "proposals.jsonl", "a", encoding="utf-8") as f: f.write(json.dumps(rec, ensure_ascii=False) + "\n")
     return {"done": "proposed", "id": rec["id"]}
@@ -123,6 +130,46 @@ def set_cell(slug: str, iid: str, column: str, value: str, who: str) -> dict:
             lines[n] = "| " + " | ".join(cells) + " |"
     return save(slug, it["file"], "\n".join(lines) + "\n", who, f"{iid}: {column} = {value}")
 
+def search(slug: str, text: str, who, most: int = 60) -> list:
+    """Lines holding text (any case) in the files who may read: {file, line (from 1), text}."""
+    t, out = text.lower(), []
+    for rel in files(slug, who):
+        try: lines = read(slug, rel, who).splitlines()
+        except UnicodeDecodeError: continue   # a file that is not text
+        out += [{"file": rel, "line": n, "text": l[:300]} for n, l in enumerate(lines, 1) if t in l.lower()]
+        if len(out) >= most: break
+    return out[:most]
+
+# --- Work by AIs (Aviary step "project": a model's tools read and propose through its own mask, never beyond the person who started it) ---
+
+CALLS = {"list": "the projects it may see", "files": "a project's files it may read", "read": "one file's text", "search": "lines holding a text", "issues": "the issue rows (id, file, status and the other columns)", "propose": "a changed or new file, kept as a proposal unless its mask lets it write", "issue_status": "an issue's status changed (kept as a proposal unless its mask lets it write)"}
+
+async def step(config: dict, inputs: dict, ctx) -> dict:
+    """config: {"call": one of CALLS, "as": "agent:<profile>" (default agent:local), "args": {name: template over the step's inputs}, "give": name (result)}. The run's starter has to be allowed too: a run without a starter sees only projects that name no owner."""
+    from tools.aviary import plan as AP
+    agent, a = str(config.get("as") or "agent:local"), AP.render(config.get("args") or {}, inputs)
+    if not agent.startswith("agent:"): raise PermissionError(f"a project step works as an AI (agent:<profile>), not as {agent}")
+    who, call, slug = (agent, str(ctx.run.meta.get("owner") or "")), config["call"], MN.slug(str(a.get("project") or "")) if a.get("project") else ""
+    if call not in CALLS: raise ValueError(f"""no project call {call}; the calls are: {", ".join(CALLS)}""")
+    if call == "list": out = [{k: p[k] for k in ("slug", "name", "about")} for p in projects(who)]
+    elif call == "files": out = files(slug, who)
+    elif call == "read": out = read(slug, a["file"], who)
+    elif call == "search": out = search(slug, a["text"], who)
+    elif call == "issues": out = [{"id": i["id"], "file": i["file"], **i["cells"]} for i in issues(slug, who) if not a.get("status") or i["cells"].get("status", "").strip("* ").lower() == str(a["status"]).lower()]
+    elif call == "propose": out = save(slug, a["file"], a["text"], who, a.get("why", ""))
+    else: out = set_cell(slug, a["id"], "status", a["status"], who) if a["status"] in STATUSES else {"done": "refused", "why": f"""status is one of {", ".join(STATUSES)}"""}
+    ctx.run.note("project", step=ctx.step["id"], call=call, project=slug, who=_name(who))
+    return {config.get("give", "result"): out}
+
+def new(slug: str, name: str, about: str, owner: str, masks: dict = None) -> str:
+    """A project folder with its _project.json: the owner sees and changes everything; nobody else sees anything but what masks give (none unless given). Refused if the folder exists."""
+    d = _dir(slug)
+    if d.exists(): raise FileExistsError(f"a project {d.name} exists already")
+    d.mkdir(parents=True)
+    (d / "_project.json").write_text(json.dumps({"name": name or d.name, "about": about, "owner": owner, "masks": masks or {}}, indent=1, ensure_ascii=False))
+    _journal(d.name, op="new", file="_project.json", author=owner)
+    return d.name
+
 # --- Files laid out as the portal's data/ ---
 
 def placed(slug: str, who: str) -> list:
@@ -157,6 +204,13 @@ def import_preview(slug: str, data: bytes, who: str) -> list:
     """What an import would do, file by file: new, changed, same, or refused (not writable by who)."""
     with zipfile.ZipFile(io.BytesIO(data)) as z:
         return [{"file": n, "state": "refused" if not _may(slug, who, "write", n) else "new" if not (_dir(slug) / n).exists() else "same" if (_dir(slug) / n).read_bytes() == z.read(n) else "changed"} for n in z.namelist() if not n.endswith("/") and n != "_export.json"]
+
+def new_from(data: bytes, owner: str, slug: str = "") -> str:
+    """A new project from an exported or starter zip: its _project.json gives the name, about and masks (the one making it is the owner, whatever the zip says), its other files are written as they are."""
+    with zipfile.ZipFile(io.BytesIO(data)) as z: m = json.loads(z.read("_project.json")) if "_project.json" in z.namelist() else {}
+    s = new(slug or m.get("slug") or m.get("name") or "project", m.get("name", ""), m.get("about", ""), owner, m.get("masks"))
+    import_apply(s, data, owner, [n for n in zipfile.ZipFile(io.BytesIO(data)).namelist() if n != "_project.json"])
+    return s
 
 def import_apply(slug: str, data: bytes, who: str, only: list = None) -> list:
     """Writes the new and changed files of an import that who may write (only: these of them), each earlier version kept; proposes instead where who may only propose."""

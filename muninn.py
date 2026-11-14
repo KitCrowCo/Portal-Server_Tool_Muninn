@@ -43,6 +43,17 @@ def init_module(env: dict):
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     projects.init()
     if "register_bridge_slot" in ENV: ENV["register_bridge_slot"]("muninn", bridge_slot)
+    if not _to_aviary(): ENV["register_startup"](_to_aviary_later)   # Aviary may load after this tool
+
+def _to_aviary() -> bool:
+    """Gives Aviary (when this portal has it) the step "project" and this tool's shipped library: the pipelines an AI uses as tools on projects, and the mode that works with them. Answers whether Aviary was there."""
+    av = getattr(ENV["tools"].get("aviary"), "AVIARY", None)
+    if av and "project" not in av.types:
+        av.types["project"] = projects.step
+        av.lib.shipped.append(Path(__file__).parent / "library")
+    return bool(av)
+
+async def _to_aviary_later(): _to_aviary()
 
 # --- Files ---
 

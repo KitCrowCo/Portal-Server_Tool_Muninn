@@ -6,20 +6,12 @@
  ],
  "about": "A local model working on the shared projects it may see (Muninn), as agent:local: it reads state, issues and files, and proposes changes the owner accepts or declines.",
  "inputs": {
-  "tools": [
-   "project_list",
-   "project_files",
-   "project_read",
-   "project_search",
-   "project_issues",
-   "project_propose",
-   "project_issue_status"
-  ],
   "skills": [
    "working-on-a-project"
   ],
   "system": "You are a careful helper on a shared project. You work only through your project tools; you cannot change anything without the owner accepting it.",
-  "rounds": 30
+  "rounds": 30,
+  "projects": true
  },
  "pins": {}
 }

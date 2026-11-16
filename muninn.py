@@ -51,6 +51,7 @@ def _to_aviary() -> bool:
     if av and "project" not in av.types:
         av.types["project"] = projects.step
         av.lib.shipped.append(Path(__file__).parent / "library")
+        ENV["tools"]["aviary"].agent_loop.register_toolset("projects", projects.ProjectTools, lambda cfg: cfg.get("projects"))   # the agent loop's own tools over projects (config "projects": true or [slugs])
     return bool(av)
 
 async def _to_aviary_later(): _to_aviary()

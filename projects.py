@@ -161,6 +161,35 @@ async def step(config: dict, inputs: dict, ctx) -> dict:
     ctx.run.note("project", step=ctx.step["id"], call=call, project=slug, who=_name(who))
     return {config.get("give", "result"): out}
 
+class ProjectTools:
+    """The agent loop's toolset over projects (tools/aviary/agent_loop.py): the same calls as the step, as tools. config "projects": true (every project its mask shows) or [slugs]; "as": agent:<profile> (agent:local). Both the agent's mask and the run starter's rights have to allow each read and change."""
+    def __init__(self, cfg, ctx):
+        self.who, self.only = (str(cfg.get("as") or "agent:local"), str(ctx.run.meta.get("owner") or "")), cfg["projects"] if isinstance(cfg["projects"], list) else None
+        if not self.who[0].startswith("agent:"): raise PermissionError(f"projects are worked on as an AI (agent:<profile>), not as {self.who[0]}")
+    def _slug(self, a: dict) -> str:
+        s = MN.slug(str(a.get("project") or ""))
+        if self.only is not None and s not in self.only: raise PermissionError(f"this run works on {', '.join(self.only)}, not {s}")
+        return s
+    async def open(self) -> str: return f"""Projects: shared files (state, issues, decisions, code) you read and change through your mask; every change you propose waits for the project's owner. Start with project_list, then the project's STATE and its open issues. Working as {self.who[0]} for {self.who[1] or "nobody"}."""
+    async def tools(self) -> list: return self.catalog({})
+    @staticmethod
+    def catalog(cfg: dict) -> list:
+        t = lambda name, desc, props, ro: {"name": name, "description": desc, "inputSchema": {"type": "object", "properties": {k: {"type": "string", "description": d} for k, d in props.items()}, "required": [k for k in props if k not in ("status", "why")]}, "annotations": {"readOnlyHint": ro}}
+        P_ = {"project": "its short name, as project_list gives it"}
+        return [t("project_list", CALLS["list"], {}, True), t("project_files", CALLS["files"], P_, True), t("project_read", CALLS["read"], {**P_, "file": "path inside the project"}, True), t("project_search", CALLS["search"], {**P_, "text": "text to find"}, True),
+                t("project_issues", CALLS["issues"], {**P_, "status": "only this status (open, built, test, proposal, done); empty for all"}, True), t("project_propose", CALLS["propose"], {**P_, "file": "path inside the project", "text": "the whole new text", "why": "one or two sentences for the owner"}, False), t("project_issue_status", CALLS["issue_status"], {**P_, "id": "issue id, like I-03", "status": "open, built, test, proposal or done"}, False)]
+    async def call(self, name, a):
+        w = self.who
+        if name == "project_list": return True, json.dumps([{k: p[k] for k in ("slug", "name", "about")} for p in projects(w) if self.only is None or p["slug"] in self.only], ensure_ascii=False)
+        if name == "project_files": return True, "\n".join(files(self._slug(a), w)) or "(nothing it may read)"
+        if name == "project_read": return True, read(self._slug(a), a["file"], w)
+        if name == "project_search": return True, "\n".join(f"""{h["file"]}:{h["line"]}: {h["text"]}""" for h in search(self._slug(a), a["text"], w)) or "(no lines)"
+        if name == "project_issues": return True, json.dumps([{"id": i["id"], "file": i["file"], **i["cells"]} for i in issues(self._slug(a), w) if not a.get("status") or i["cells"].get("status", "").strip("* ").lower() == str(a["status"]).lower()], ensure_ascii=False)
+        if name == "project_propose": return True, json.dumps(save(self._slug(a), a["file"], a["text"], w, a.get("why", "")))
+        if a["status"] not in STATUSES: return False, f"""status is one of {", ".join(STATUSES)}"""
+        return True, json.dumps(set_cell(self._slug(a), a["id"], "status", a["status"], w))
+    async def close(self, status) -> dict: return {}
+
 def new(slug: str, name: str, about: str, owner: str, masks: dict = None) -> str:
     """A project folder with its _project.json: the owner sees and changes everything; nobody else sees anything but what masks give (none unless given). Refused if the folder exists."""
     d = _dir(slug)

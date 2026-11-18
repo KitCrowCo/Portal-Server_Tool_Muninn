@@ -1,6 +1,6 @@
 """tools/muninn/projects.py - projects shared by people and AIs: state, issues, decisions, goals and guides as plain files, read and changed through masks.
 A project is a folder under data/_tools/muninn/projects/<slug>/ - typically the checkout of a private repository kept in sync by Dev Studio (so the files travel by git like code).
-  _project.json   {"name", "about", "owner", "masks": {who: {"read": [globs], "write": [globs], "how": "direct" | "propose"}}}
+  _project.json   {"name", "about", "owner", "masks": {who: {"read": [globs], "write": [globs], "how": "direct" | "propose", "direct": [globs written directly even when "how" is propose: an AI's own to-do list or plan in the project]}}}
                   who: a portal user name, or "agent:<profile>" for an AI (a local model's profile, "agent:claude" for an outside one). The owner sees and changes everything; anyone else sees only what a mask gives them.
   <any>.md / .json      the project's files, in whatever folders it has (context/, data/, claude/ ...)
   data/...        files laid out as the portal's own data/ - "put in place" copies one to the same path in the portal (never over an existing file without asking)
@@ -34,9 +34,13 @@ def _may(slug: str, who, what: str, rel: str) -> bool:
     if not m.get("owner") or who == m["owner"]: return True
     return any(fnmatch.fnmatch(rel, g) for g in (m.get("masks", {}).get(who, {}).get(what) or []))
 
-def how(slug: str, who) -> str:
-    if isinstance(who, tuple): return "direct" if all(how(slug, w) == "direct" for w in who) else "propose"
-    return "direct" if not _meta(slug).get("owner") or who == _meta(slug)["owner"] else _meta(slug).get("masks", {}).get(who, {}).get("how", "propose")
+def how(slug: str, who, rel: str = "") -> str:
+    """Whether who's change to rel is written ("direct") or kept as a proposal: the owner writes directly; anyone else as their mask says - its "how", or a "direct" glob that rel matches."""
+    if isinstance(who, tuple): return "direct" if all(how(slug, w, rel) == "direct" for w in who) else "propose"
+    m = _meta(slug)
+    if not m.get("owner") or who == m["owner"]: return "direct"
+    mask = m.get("masks", {}).get(who, {})
+    return "direct" if mask.get("how") == "direct" or (rel and any(fnmatch.fnmatch(rel, g) for g in mask.get("direct") or [])) else "propose"
 
 def projects(who: str) -> list:
     """The projects who sees anything of: {slug, name, about, owner, files (count seen)}."""
@@ -81,13 +85,19 @@ def save(slug: str, rel: str, text: str, who: str, why: str = "") -> dict:
     """A file changed by who: written when who may write it directly, kept as a proposal when who may only propose. Answers what happened."""
     if not _may(slug, who, "write", rel): raise PermissionError(f"{_name(who)} may not change {rel}")
     if rel == "_project.json" and _meta(slug).get("owner") and who != _meta(slug)["owner"]: raise PermissionError("only the project's owner changes who may see and change what (_project.json)")
-    if how(slug, who) == "direct":
+    if how(slug, who, rel) == "direct":
         _write(slug, rel, text, _name(who))
         return {"done": "written"}
     rec = {"id": MN._new_id(), "t": MN._now(), "file": rel, "text": text, "why": why, "by": _name(who), "status": "pending"}
+    earlier = [r for r in proposals(slug) if r["file"] == rel and r["by"] == _name(who)]   # this one is built on them (_base_text), so it replaces them: one answer takes in every change so far
     (_dir(slug) / ".muninn").mkdir(exist_ok=True)
-    with open(_dir(slug) / ".muninn" / "proposals.jsonl", "a", encoding="utf-8") as f: f.write(json.dumps(rec, ensure_ascii=False) + "\n")
-    return {"done": "proposed", "id": rec["id"]}
+    with open(_dir(slug) / ".muninn" / "proposals.jsonl", "a", encoding="utf-8") as f: f.write("".join(json.dumps(x, ensure_ascii=False) + "\n" for x in [*({**r, "status": "superseded", "by_newer": rec["id"]} for r in earlier), rec]))
+    return {"done": "proposed", "id": rec["id"], **({"replaces": [r["id"] for r in earlier]} if earlier else {})}
+
+def _base_text(slug: str, rel: str, who) -> str:
+    """The text a change by who starts from: their newest proposal for the file still waiting, else the file. So several changes to one file (issue after issue) build on each other and one answer takes them all."""
+    mine = [r for r in proposals(slug) if r["file"] == rel and r["by"] == _name(who)]
+    return mine[-1]["text"] if mine else read(slug, rel, who)
 
 def proposals(slug: str, status: str = "pending") -> list:
     p = _dir(slug) / ".muninn" / "proposals.jsonl"
@@ -109,11 +119,11 @@ _ROW = re.compile(r"^\|\s*([A-Z]+-\d+)\s*\|")
 def _cells(line: str) -> list: return [c.strip() for c in line.strip().strip("|").split("|")]
 
 def issues(slug: str, who: str) -> list:
-    """Every issue row of every Markdown file who may read: {id, file, cells: {column: value}}. Columns come from the table's header line."""
+    """Every issue row of every Markdown file who may read, as who would have it (their changes still waiting included): {id, file, cells: {column: value}}. Columns come from the table's header line."""
     out = []
     for rel in [f for f in files(slug, who) if f.endswith(".md")]:
         head = []
-        for line in read(slug, rel, who).splitlines():
+        for line in _base_text(slug, rel, who).splitlines():   # with who's own changes still waiting: an issue it added can be worked on before the answer
             if line.startswith("|") and not _ROW.match(line) and not set(line) <= set("|-: "): head = [h.lower() for h in _cells(line)]
             elif _ROW.match(line) and "status" in head: out.append({"id": _ROW.match(line)[1], "file": rel, "cells": dict(zip(head, _cells(line)))})
     return out
@@ -121,7 +131,7 @@ def issues(slug: str, who: str) -> list:
 def set_cell(slug: str, iid: str, column: str, value: str, who: str) -> dict:
     """One cell of an issue row changed in place (its status, where it is handled)."""
     it = next(i for i in issues(slug, who) if i["id"] == iid)
-    lines, head = read(slug, it["file"], who).splitlines(), []
+    lines, head = _base_text(slug, it["file"], who).splitlines(), []
     for n, line in enumerate(lines):
         if line.startswith("|") and not _ROW.match(line) and not set(line) <= set("|-: "): head = [h.lower() for h in _cells(line)]
         if _ROW.match(line) and _ROW.match(line)[1] == iid:
@@ -129,6 +139,20 @@ def set_cell(slug: str, iid: str, column: str, value: str, who: str) -> dict:
             cells[head.index(column.lower())] = value.replace("|", "/")
             lines[n] = "| " + " | ".join(cells) + " |"
     return save(slug, it["file"], "\n".join(lines) + "\n", who, f"{iid}: {column} = {value}")
+
+def issue_add(slug: str, rel: str, cells: dict, who) -> dict:
+    """A new issue row at the end of the issue table in rel: the next id of the table's own prefix (I-07 after I-06), status "open" unless given, the other columns by name (any not named left empty). Written or proposed like any change (save)."""
+    lines, head, last, ids = _base_text(slug, rel, who).splitlines(), [], None, []
+    for n, line in enumerate(lines):
+        if line.startswith("|") and not _ROW.match(line) and not set(line) <= set("|-: "): head = [h.lower() for h in _cells(line)]
+        if _ROW.match(line) and "status" in head: last, ids = n, [*ids, _ROW.match(line)[1]]
+    if last is None: raise ValueError(f"{rel} has no issue table yet (a Markdown table whose first column is an id like I-01 and that has a Status column)")
+    pre, num = ids[-1].split("-")[0], max(int(i.split("-")[1]) for i in ids) + 1
+    width = len(ids[-1].split("-")[1])
+    iid, given = f"{pre}-{num:0{width}d}", {str(k).lower(): str(v).replace("|", "/").replace("\n", " ") for k, v in cells.items()}
+    row = [iid if i == 0 else given.get(h, "open" if h == "status" else "") for i, h in enumerate(head)]
+    lines.insert(last + 1, "| " + " | ".join(row) + " |")
+    return {**save(slug, rel, "\n".join(lines) + "\n", who, f"""new issue {iid}: {given.get("title") or given.get(head[1] if len(head) > 1 else "", "")}"""), "id": iid}
 
 def search(slug: str, text: str, who, most: int = 60) -> list:
     """Lines holding text (any case) in the files who may read: {file, line (from 1), text}."""
@@ -142,7 +166,7 @@ def search(slug: str, text: str, who, most: int = 60) -> list:
 
 # --- Work by AIs (Aviary step "project": a model's tools read and propose through its own mask, never beyond the person who started it) ---
 
-CALLS = {"list": "the projects it may see", "files": "a project's files it may read", "read": "one file's text", "search": "lines holding a text", "issues": "the issue rows (id, file, status and the other columns)", "propose": "a changed or new file, kept as a proposal unless its mask lets it write", "issue_status": "an issue's status changed (kept as a proposal unless its mask lets it write)"}
+CALLS = {"list": "the projects it may see", "files": "a project's files it may read", "read": "one file's text", "search": "lines holding a text", "issues": "the issue rows (id, file, status and the other columns)", "propose": "a changed or new file, kept as a proposal unless its mask lets it write", "issue_status": "an issue's status changed (kept as a proposal unless its mask lets it write)", "issue_add": "a new issue row in a file's issue table (next id, status open)"}
 
 async def step(config: dict, inputs: dict, ctx) -> dict:
     """config: {"call": one of CALLS, "as": "agent:<profile>" (default agent:local), "args": {name: template over the step's inputs}, "give": name (result)}. The run's starter has to be allowed too: a run without a starter sees only projects that name no owner."""
@@ -177,7 +201,8 @@ class ProjectTools:
         t = lambda name, desc, props, ro: {"name": name, "description": desc, "inputSchema": {"type": "object", "properties": {k: {"type": "string", "description": d} for k, d in props.items()}, "required": [k for k in props if k not in ("status", "why")]}, "annotations": {"readOnlyHint": ro}}
         P_ = {"project": "its short name, as project_list gives it"}
         return [t("project_list", CALLS["list"], {}, True), t("project_files", CALLS["files"], P_, True), t("project_read", CALLS["read"], {**P_, "file": "path inside the project"}, True), t("project_search", CALLS["search"], {**P_, "text": "text to find"}, True),
-                t("project_issues", CALLS["issues"], {**P_, "status": "only this status (open, built, test, proposal, done); empty for all"}, True), t("project_propose", CALLS["propose"], {**P_, "file": "path inside the project", "text": "the whole new text", "why": "one or two sentences for the owner"}, False), t("project_issue_status", CALLS["issue_status"], {**P_, "id": "issue id, like I-03", "status": "open, built, test, proposal or done"}, False)]
+                t("project_issues", CALLS["issues"], {**P_, "status": "only this status (open, built, test, proposal, done); empty for all"}, True), t("project_propose", CALLS["propose"], {**P_, "file": "path inside the project", "text": "the whole new text", "why": "one or two sentences for the owner"}, False), t("project_issue_status", CALLS["issue_status"], {**P_, "id": "issue id, like I-03", "status": "open, built, test, proposal or done"}, False),
+                t("project_issue_add", CALLS["issue_add"], {**P_, "file": "the file holding the issue table", "columns": "JSON object of the row's columns by their header names, e.g. {\"title\": \"...\", \"area\": \"...\"}"}, False)]
     async def call(self, name, a):
         w = self.who
         if name == "project_list": return True, json.dumps([{k: p[k] for k in ("slug", "name", "about")} for p in projects(w) if self.only is None or p["slug"] in self.only], ensure_ascii=False)
@@ -186,6 +211,10 @@ class ProjectTools:
         if name == "project_search": return True, "\n".join(f"""{h["file"]}:{h["line"]}: {h["text"]}""" for h in search(self._slug(a), a["text"], w)) or "(no lines)"
         if name == "project_issues": return True, json.dumps([{"id": i["id"], "file": i["file"], **i["cells"]} for i in issues(self._slug(a), w) if not a.get("status") or i["cells"].get("status", "").strip("* ").lower() == str(a["status"]).lower()], ensure_ascii=False)
         if name == "project_propose": return True, json.dumps(save(self._slug(a), a["file"], a["text"], w, a.get("why", "")))
+        if name == "project_issue_add":
+            try: cols = json.loads(a["columns"]) if isinstance(a["columns"], str) else a["columns"]
+            except json.JSONDecodeError as e: return False, f"columns is not a JSON object: {e}"
+            return True, json.dumps(issue_add(self._slug(a), a["file"], cols, w))
         if a["status"] not in STATUSES: return False, f"""status is one of {", ".join(STATUSES)}"""
         return True, json.dumps(set_cell(self._slug(a), a["id"], "status", a["status"], w))
     async def close(self, status) -> dict: return {}

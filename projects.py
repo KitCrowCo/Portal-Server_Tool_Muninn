@@ -1,7 +1,7 @@
 """tools/muninn/projects.py - projects shared by people and AIs: state, issues, decisions, goals and guides as plain files, read and changed through masks.
 A project is a folder under data/_tools/muninn/projects/<slug>/ - typically the checkout of a private repository kept in sync by Dev Studio (so the files travel by git like code).
   _project.json   {"name", "about", "owner", "masks": {who: {"read": [globs], "write": [globs], "how": "direct" | "propose", "direct": [globs written directly even when "how" is propose: an AI's own to-do list or plan in the project]}}}
-                  who: a portal user name, or "agent:<profile>" for an AI (a local model's profile, "agent:claude" for an outside one). The owner sees and changes everything; anyone else sees only what a mask gives them.
+                  who: a portal user name, or "agent:<profile>" / "ai:<account>" for an AI (a local model's profile, "agent:claude" for an outside one). The owner sees and changes everything; anyone else sees only what a mask gives them.
   <any>.md / .json      the project's files, in whatever folders it has (context/, data/, claude/ ...)
   data/...        files laid out as the portal's own data/ - "put in place" copies one to the same path in the portal (never over an existing file without asking)
   An AI works on a project through the Aviary step "project" (step(), CALLS) as agent:<profile> on behalf of the run's starter: both have to be allowed.
@@ -21,6 +21,7 @@ def init():
     ROOT.mkdir(parents=True, exist_ok=True)
 
 # --- Projects and masks ---
+AI_WHO = ("agent:", "ai:")   # an AI working on projects: a local model's profile (agent:<profile>) or a portal AI account (ai:<account>, as Aviary's reach runs work); each needs its own mask
 
 def _meta(slug: str) -> dict: return json.loads(p.read_text()) if (p := ROOT / slug / "_project.json").exists() else {"name": slug, "about": "", "owner": "", "masks": {}}
 def _dir(slug: str) -> Path: return ROOT / MN.slug(slug)
@@ -172,7 +173,7 @@ async def step(config: dict, inputs: dict, ctx) -> dict:
     """config: {"call": one of CALLS, "as": "agent:<profile>" (default agent:local), "args": {name: template over the step's inputs}, "give": name (result)}. The run's starter has to be allowed too: a run without a starter sees only projects that name no owner."""
     from tools.aviary import plan as AP
     agent, a = str(config.get("as") or "agent:local"), AP.render(config.get("args") or {}, inputs)
-    if not agent.startswith("agent:"): raise PermissionError(f"a project step works as an AI (agent:<profile>), not as {agent}")
+    if not agent.startswith(AI_WHO): raise PermissionError(f"a project step works as an AI (agent:<profile> or ai:<account>), not as {agent}")
     who, call, slug = (agent, str(ctx.run.meta.get("owner") or "")), config["call"], MN.slug(str(a.get("project") or "")) if a.get("project") else ""
     if call not in CALLS: raise ValueError(f"""no project call {call}; the calls are: {", ".join(CALLS)}""")
     if call == "list": out = [{k: p[k] for k in ("slug", "name", "about")} for p in projects(who)]
@@ -189,7 +190,7 @@ class ProjectTools:
     """The agent loop's toolset over projects (tools/aviary/agent_loop.py): the same calls as the step, as tools. config "projects": true (every project its mask shows) or [slugs]; "as": agent:<profile> (agent:local). Both the agent's mask and the run starter's rights have to allow each read and change."""
     def __init__(self, cfg, ctx):
         self.who, self.only = (str(cfg.get("as") or "agent:local"), str(ctx.run.meta.get("owner") or "")), cfg["projects"] if isinstance(cfg["projects"], list) else None
-        if not self.who[0].startswith("agent:"): raise PermissionError(f"projects are worked on as an AI (agent:<profile>), not as {self.who[0]}")
+        if not self.who[0].startswith(AI_WHO): raise PermissionError(f"projects are worked on as an AI (agent:<profile> or ai:<account>), not as {self.who[0]}")
     def _slug(self, a: dict) -> str:
         s = MN.slug(str(a.get("project") or ""))
         if self.only is not None and s not in self.only: raise PermissionError(f"this run works on {', '.join(self.only)}, not {s}")

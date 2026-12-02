@@ -14,7 +14,8 @@ from tools.muninn import muninn as MN
 
 ROOT = Path("./data/_tools/muninn/projects")
 PORTAL_DATA = Path("./data")
-STATUSES = ["open", "built", "test", "proposal", "done"]
+STATUSES = ["open", "built", "test", "proposal", "done"]   # an issue's states unless its project names its own ("statuses" in _project.json: a planning project may use next, doing, waiting, parked, done, dropped)
+def statuses(slug: str) -> list: return [str(x).lower() for x in _meta(MN.slug(slug)).get("statuses") or []] or STATUSES
 _SKIP = (".git", ".muninn")
 
 def init():
@@ -182,7 +183,7 @@ async def step(config: dict, inputs: dict, ctx) -> dict:
     elif call == "search": out = search(slug, a["text"], who)
     elif call == "issues": out = [{"id": i["id"], "file": i["file"], **i["cells"]} for i in issues(slug, who) if not a.get("status") or i["cells"].get("status", "").strip("* ").lower() == str(a["status"]).lower()]
     elif call == "propose": out = save(slug, a["file"], a["text"], who, a.get("why", ""))
-    else: out = set_cell(slug, a["id"], "status", a["status"], who) if a["status"] in STATUSES else {"done": "refused", "why": f"""status is one of {", ".join(STATUSES)}"""}
+    else: out = set_cell(slug, a["id"], "status", a["status"], who) if a["status"] in statuses(slug) else {"done": "refused", "why": f"""status is one of {", ".join(statuses(slug))}"""}
     ctx.run.note("project", step=ctx.step["id"], call=call, project=slug, who=_name(who))
     return {config.get("give", "result"): out}
 
@@ -202,7 +203,7 @@ class ProjectTools:
         t = lambda name, desc, props, ro: {"name": name, "description": desc, "inputSchema": {"type": "object", "properties": {k: {"type": "string", "description": d} for k, d in props.items()}, "required": [k for k in props if k not in ("status", "why")]}, "annotations": {"readOnlyHint": ro}}
         P_ = {"project": "its short name, as project_list gives it"}
         return [t("project_list", CALLS["list"], {}, True), t("project_files", CALLS["files"], P_, True), t("project_read", CALLS["read"], {**P_, "file": "path inside the project"}, True), t("project_search", CALLS["search"], {**P_, "text": "text to find"}, True),
-                t("project_issues", CALLS["issues"], {**P_, "status": "only this status (open, built, test, proposal, done); empty for all"}, True), t("project_propose", CALLS["propose"], {**P_, "file": "path inside the project", "text": "the whole new text", "why": "one or two sentences for the owner"}, False), t("project_issue_status", CALLS["issue_status"], {**P_, "id": "issue id, like I-03", "status": "open, built, test, proposal or done"}, False),
+                t("project_issues", CALLS["issues"], {**P_, "status": "only this status (the project's own list: STATUSES unless its _project.json names others); empty for all"}, True), t("project_propose", CALLS["propose"], {**P_, "file": "path inside the project", "text": "the whole new text", "why": "one or two sentences for the owner"}, False), t("project_issue_status", CALLS["issue_status"], {**P_, "id": "issue id, like I-03", "status": "open, built, test, proposal or done"}, False),
                 t("project_issue_add", CALLS["issue_add"], {**P_, "file": "the file holding the issue table", "columns": "JSON object of the row's columns by their header names, e.g. {\"title\": \"...\", \"area\": \"...\"}"}, False)]
     async def call(self, name, a):
         w = self.who
@@ -216,16 +217,16 @@ class ProjectTools:
             try: cols = json.loads(a["columns"]) if isinstance(a["columns"], str) else a["columns"]
             except json.JSONDecodeError as e: return False, f"columns is not a JSON object: {e}"
             return True, json.dumps(issue_add(self._slug(a), a["file"], cols, w))
-        if a["status"] not in STATUSES: return False, f"""status is one of {", ".join(STATUSES)}"""
+        if a["status"] not in statuses(self._slug(a)): return False, f"""status is one of {", ".join(statuses(self._slug(a)))}"""
         return True, json.dumps(set_cell(self._slug(a), a["id"], "status", a["status"], w))
     async def close(self, status) -> dict: return {}
 
-def new(slug: str, name: str, about: str, owner: str, masks: dict = None) -> str:
+def new(slug: str, name: str, about: str, owner: str, masks: dict = None, more: dict = None) -> str:
     """A project folder with its _project.json: the owner sees and changes everything; nobody else sees anything but what masks give (none unless given). Refused if the folder exists."""
     d = _dir(slug)
     if d.exists(): raise FileExistsError(f"a project {d.name} exists already")
     d.mkdir(parents=True)
-    (d / "_project.json").write_text(json.dumps({"name": name or d.name, "about": about, "owner": owner, "masks": masks or {}}, indent=1, ensure_ascii=False))
+    (d / "_project.json").write_text(json.dumps({**(more or {}), "name": name or d.name, "about": about, "owner": owner, "masks": masks or {}}, indent=1, ensure_ascii=False))   # more: the rest of a starter's _project.json (its own statuses ...)
     _journal(d.name, op="new", file="_project.json", author=owner)
     return d.name
 
@@ -267,7 +268,7 @@ def import_preview(slug: str, data: bytes, who: str) -> list:
 def new_from(data: bytes, owner: str, slug: str = "") -> str:
     """A new project from an exported or starter zip: its _project.json gives the name, about and masks (the one making it is the owner, whatever the zip says), its other files are written as they are."""
     with zipfile.ZipFile(io.BytesIO(data)) as z: m = json.loads(z.read("_project.json")) if "_project.json" in z.namelist() else {}
-    s = new(slug or m.get("slug") or m.get("name") or "project", m.get("name", ""), m.get("about", ""), owner, m.get("masks"))
+    s = new(slug or m.get("slug") or m.get("name") or "project", m.get("name", ""), m.get("about", ""), owner, m.get("masks"), {k: v for k, v in m.items() if k not in ("name", "about", "owner", "masks", "slug")})
     import_apply(s, data, owner, [n for n in zipfile.ZipFile(io.BytesIO(data)).namelist() if n != "_project.json"])
     return s
 

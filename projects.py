@@ -28,14 +28,19 @@ def _mask_of(m: dict, who: str) -> dict:
     if who.startswith("ai:") and who[3:] in masks: return masks[who[3:]]
     return {}
 
+def exists(slug: str) -> bool:
+    return (_dir(slug) / "_project.json").exists()
+
 def _may(slug: str, who, what: str, rel: str) -> bool:
     if isinstance(who, tuple): return all(_may(slug, w, what, rel) for w in who)
+    if not exists(slug): return False
     m = _meta(slug)
     if not m.get("owner") or who == m["owner"]: return True
     return any(fnmatch.fnmatch(rel, g) for g in (_mask_of(m, who).get(what) or []))
 
 def how(slug: str, who, rel: str = "") -> str:
     if isinstance(who, tuple): return "direct" if all(how(slug, w, rel) == "direct" for w in who) else "propose"
+    if not exists(slug): return "propose"
     m = _meta(slug)
     if not m.get("owner") or who == m["owner"]: return "direct"
     mask = _mask_of(m, who)
@@ -82,8 +87,79 @@ def _write(slug: str, rel: str, text: str, author: str):
     p.write_text(text, encoding="utf-8")
     _journal(slug, op="write", file=rel, author=author)
 
+
+# --- Staged New-Project Creation Proposals (Stakes Rule: owner approves before project is created) ---
+
+def _pending_path() -> Path: return ROOT / "_pending_projects.jsonl"
+
+def pending_projects(owner: str = "", status: str = "pending") -> list:
+    p = _pending_path()
+    rows = {r["id"]: r for r in (json.loads(l) for l in p.read_text(encoding="utf-8").splitlines() if l.strip())} if p.exists() else {}
+    return [r for r in rows.values() if (not status or r.get("status") == status) and (not owner or r.get("owner") == owner)]
+
+def _clean_rel(rel: str) -> str:
+    r = str(rel or "").replace("\\", "/").lstrip("/")
+    if not r or ".." in Path(r).parts or set(Path(r).parts) & set(_SKIP) or r == "_project.json":
+        raise ValueError(f"invalid project file path: {rel}")
+    return r
+
+def propose_new(slug: str, name: str, about: str, who, why: str = "", init_files: dict = None, statuses_list: list = None) -> dict:
+    """Proposes creating a brand-new Muninn project owned by the starter/owner, with the actor's user mask and optional initial files staged for one-click owner approval."""
+    s = MN.slug(slug or name)
+    if not s: raise ValueError("project slug or name is required")
+    if exists(s): raise FileExistsError(f"project {s!r} already exists — use project_propose to propose files inside it")
+    actor, owner = (who[0], who[1]) if isinstance(who, tuple) else (str(who), "")
+    actor_key = actor[3:] if actor.startswith("ai:") else actor
+    masks = {actor_key: {"read": ["*"], "write": ["*"], "how": "propose", "direct": ["LOG.md", "*/LOG.md", "*/*/LOG.md"]}}
+    cleaned = {_clean_rel(k): str(v) for k, v in (init_files or {}).items()}
+    earlier = [r for r in pending_projects("", "pending") if r["slug"] == s and r["by"] == _name(who)]
+    merged_files = {**(earlier[-1].get("files") or {}), **cleaned} if earlier else cleaned
+    rec = {
+        "id": MN._new_id(), "t": MN._now(), "slug": s, "name": name or s, "about": about or "",
+        "owner": owner, "actor": actor, "by": _name(who), "masks": masks,
+        "statuses": [str(x).lower() for x in (statuses_list or []) if str(x).strip()],
+        "files": merged_files, "why": why or f"Create new project {name or s}", "status": "pending",
+    }
+    ROOT.mkdir(parents=True, exist_ok=True)
+    with open(_pending_path(), "a", encoding="utf-8") as f:
+        f.write("".join(json.dumps(x, ensure_ascii=False) + "\n" for x in [*({**r, "status": "superseded", "by_newer": rec["id"]} for r in earlier), rec]))
+    return {"done": "proposed_project", "id": rec["id"], "slug": s, "owner": owner, "files": sorted(merged_files), "note": "Staged for owner approval in Approvals (Collab left toolbar or Muninn)."}
+
+def answer_new(pid: str, accept: bool, who: str) -> dict:
+    """Owner accepts or declines a staged new-project creation proposal (atomically creates _project.json + all bundled initial files on accept)."""
+    r = next((x for x in pending_projects("", "") if x["id"] == pid), None)
+    if not r: raise KeyError(f"no pending project proposal {pid}")
+    if r.get("owner") and who != r["owner"]: raise PermissionError("only the project's owner answers project creation proposals")
+    if accept:
+        s = new(r["slug"], r["name"], r["about"], r["owner"] or who, r.get("masks"), {"statuses": r["statuses"]} if r.get("statuses") else None)
+        for rel, text in (r.get("files") or {}).items():
+            _write(s, rel, text, f"""{r["by"]} (accepted by {who})""")
+    with open(_pending_path(), "a", encoding="utf-8") as f:
+        f.write(json.dumps({**r, "status": "accepted" if accept else "declined", "answered": MN._now()}, ensure_ascii=False) + "\n")
+    return {"done": "accepted" if accept else "declined", "slug": r["slug"]}
+
+def all_pending(owner: str = "") -> dict:
+    """Unified view of all pending Muninn approvals (both new-project creation proposals and file proposals inside existing projects)."""
+    file_props = []
+    if ROOT.exists():
+        for d in sorted(x for x in ROOT.iterdir() if x.is_dir()):
+            if not (d / "_project.json").exists(): continue
+            m = _meta(d.name)
+            if owner and m.get("owner") and m["owner"] != owner: continue
+            for r in proposals(d.name, "pending"):
+                file_props.append({"slug": d.name, "project_name": m.get("name") or d.name, **r})
+    return {"new_projects": pending_projects(owner, "pending"), "file_proposals": file_props}
+
 def save(slug: str, rel: str, text: str, who, why: str = "") -> dict:
-    if not _may(slug, who, "write", rel): raise PermissionError(f"{_name(who)} may not change {rel}")
+    s = MN.slug(slug)
+    if not exists(s):
+        # If this actor already has a pending project_create proposal for `slug`, bundle this file into it!
+        pend = [r for r in pending_projects("", "pending") if r["slug"] == s and r["by"] == _name(who)]
+        if pend:
+            cur = pend[-1]
+            return propose_new(s, cur["name"], cur["about"], who, why or cur.get("why", ""), init_files={_clean_rel(rel): text}, statuses_list=cur.get("statuses"))
+        raise FileNotFoundError(f"project {s!r} does not exist yet — call project_create first to propose creating it")
+    if not _may(s, who, "write", rel): raise PermissionError(f"{_name(who)} may not change {rel}")
     if rel == "_project.json" and _meta(slug).get("owner") and who != _meta(slug)["owner"]: raise PermissionError("only the project's owner changes who may see and change what (_project.json)")
     if how(slug, who, rel) == "direct":
         _write(slug, rel, text, _name(who))
@@ -159,7 +235,7 @@ def search(slug: str, text: str, who, most: int = 60) -> list:
 
 # --- Collaboration bridge (optional Aviary step & toolset; pure user-to-user masks) ---
 
-CALLS = {"list": "the projects it may see", "files": "a project's files it may read", "read": "one file's text", "search": "lines holding a text", "issues": "the issue rows", "propose": "a changed or new file (proposed unless mask allows direct)", "issue_status": "an issue's status changed", "issue_add": "a new issue row in a file's issue table"}
+CALLS = {"list": "the projects it may see (and any pending new-project proposals)", "create": "propose creating a brand-new Muninn project owned by the user (with optional initial files, staged for owner approval)", "files": "a project's files it may read", "read": "one file's text", "search": "lines holding a text", "issues": "the issue rows", "propose": "a changed or new file (proposed unless mask allows direct; also attaches files to a pending new project)", "issue_status": "an issue's status changed", "issue_add": "a new issue row in a file's issue table"}
 
 async def step(config: dict, inputs: dict, ctx) -> dict:
     from tools.aviary import plan as AP
@@ -169,6 +245,7 @@ async def step(config: dict, inputs: dict, ctx) -> dict:
     who = (actor, str(ctx.run.meta.get("owner") or ""))
     if call not in CALLS: raise ValueError(f"""no project call {call}; the calls are: {", ".join(CALLS)}""")
     if call == "list": out = [{k: p[k] for k in ("slug", "name", "about")} for p in projects(who) if actor != p.get("owner")]
+    elif call == "create": out = propose_new(slug or a.get("name", ""), a.get("name", ""), a.get("about", ""), who, a.get("why", ""), a.get("files") if isinstance(a.get("files"), dict) else json.loads(a.get("files") or "{}") if a.get("files") else None)
     elif call == "files": out = files(slug, who)
     elif call == "read": out = read(slug, a["file"], who)
     elif call == "search": out = search(slug, a["text"], who)
@@ -190,18 +267,28 @@ class ProjectTools:
         if self.only is not None and s not in self.only: raise PermissionError(f"""this run works on {", ".join(self.only)}, not {s}""")
         _guard_actor(s, self.actor)
         return s
-    async def open(self) -> str: return f"""Projects: shared files you read and change through your user mask; proposals wait for the project's owner. Start with project_list. Acting as {self.who[0]} (bounded by {self.who[1] or "nobody"})."""
+    async def open(self) -> str: return f"""Projects (Muninn): shared owner projects read and changed through your user mask; proposals wait for owner approval in Approvals. Start with project_list (an empty list means Muninn is accessible and has no projects yet — call project_create to propose a new project with optional initial files, or follow up with project_propose). Acting as {self.who[0]} (bounded by {self.who[1] or "nobody"})."""
     async def tools(self) -> list: return self.catalog({})
     @staticmethod
     def catalog(cfg: dict) -> list:
-        t = lambda name, desc, props, ro: {"name": name, "description": desc, "inputSchema": {"type": "object", "properties": {k: {"type": "string", "description": d} for k, d in props.items()}, "required": [k for k in props if k not in ("status", "why")]}, "annotations": {"readOnlyHint": ro}}
+        t = lambda name, desc, props, ro: {"name": name, "description": desc, "inputSchema": {"type": "object", "properties": {k: {"type": "string", "description": d} for k, d in props.items()}, "required": [k for k in props if k not in ("status", "why", "about", "files")]}, "annotations": {"readOnlyHint": ro}}
         P_ = {"project": "its short name, as project_list gives it"}
-        return [t("project_list", CALLS["list"], {}, True), t("project_files", CALLS["files"], P_, True), t("project_read", CALLS["read"], {**P_, "file": "path inside the project"}, True), t("project_search", CALLS["search"], {**P_, "text": "text to find"}, True),
+        return [t("project_list", CALLS["list"], {}, True),
+                t("project_create", CALLS["create"], {"project": "short slug, e.g. projects", "name": "display name, e.g. Projects", "about": "short description", "files": "optional JSON object mapping relative file paths to initial text content, e.g. {\"OVERVIEW.md\": \"# Overview\"}", "why": "one or two sentences for the owner"}, False), t("project_files", CALLS["files"], P_, True), t("project_read", CALLS["read"], {**P_, "file": "path inside the project"}, True), t("project_search", CALLS["search"], {**P_, "text": "text to find"}, True),
                 t("project_issues", CALLS["issues"], {**P_, "status": "only this status; empty for all"}, True), t("project_propose", CALLS["propose"], {**P_, "file": "path inside the project", "text": "the whole new text", "why": "one or two sentences for the owner"}, False),
                 t("project_issue_status", CALLS["issue_status"], {**P_, "id": "issue id, like I-03", "status": "new status"}, False), t("project_issue_add", CALLS["issue_add"], {**P_, "file": "the file holding the issue table", "columns": "JSON object of the row's columns by header name"}, False)]
     async def call(self, name, a):
         w = self.who
-        if name == "project_list": return True, json.dumps([{k: p[k] for k in ("slug", "name", "about")} for p in projects(w) if self.actor != p.get("owner") and (self.only is None or p["slug"] in self.only)], ensure_ascii=False)
+        if name == "project_list":
+            live = [{k: p[k] for k in ("slug", "name", "about")} for p in projects(w) if self.actor != p.get("owner") and (self.only is None or p["slug"] in self.only)]
+            pend = [{"slug": r["slug"], "name": r["name"], "about": r["about"], "status": "pending_approval", "files": sorted(r.get("files") or {})} for r in pending_projects(w[1], "pending") if r["by"] == _name(w)]
+            return True, json.dumps(live + pend, ensure_ascii=False)
+        if name == "project_create":
+            init_f = None
+            if a.get("files"):
+                try: init_f = a["files"] if isinstance(a["files"], dict) else json.loads(a["files"])
+                except json.JSONDecodeError as e: return False, f"files must be a JSON object mapping path->content: {e}"
+            return True, json.dumps(propose_new(self._slug(a), str(a.get("name") or a.get("project") or ""), str(a.get("about") or ""), w, str(a.get("why") or ""), init_f), ensure_ascii=False)
         if name == "project_files": return True, "\n".join(files(self._slug(a), w)) or "(nothing it may read)"
         if name == "project_read": return True, read(self._slug(a), a["file"], w)
         if name == "project_search": return True, "\n".join(f"""{h["file"]}:{h["line"]}: {h["text"]}""" for h in search(self._slug(a), a["text"], w)) or "(no lines)"

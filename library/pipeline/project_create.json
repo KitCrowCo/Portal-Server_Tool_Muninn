@@ -1,0 +1,57 @@
+{
+ "name": "Projects: propose a new project",
+ "group": "projects",
+ "objective": "Propose creating a new top-level Muninn project owned by the user, with optional initial files.",
+ "params": {
+  "project": {
+   "label": "Project slug",
+   "hint": "short slug, e.g. projects"
+  },
+  "name": {
+   "label": "Display name",
+   "hint": "e.g. Projects"
+  },
+  "about": {
+   "label": "About",
+   "default": ""
+  },
+  "files": {
+   "label": "Initial files (JSON object path->text)",
+   "type": "object",
+   "default": {}
+  },
+  "why": {
+   "label": "Why",
+   "default": ""
+  }
+ },
+ "steps": [
+  {
+   "id": "do",
+   "type": "project",
+   "needs": [
+    "project",
+    "name",
+    "about",
+    "files",
+    "why"
+   ],
+   "gives": [
+    "result"
+   ],
+   "keep": true,
+   "config": {
+    "call": "create",
+    "as": "agent:local",
+    "args": {
+     "project": "{project}",
+     "name": "{name}",
+     "about": "{about}",
+     "files": "{files}",
+     "why": "{why}"
+    },
+    "give": "result"
+   }
+  }
+ ]
+}

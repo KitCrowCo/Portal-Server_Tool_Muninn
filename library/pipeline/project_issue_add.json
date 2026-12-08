@@ -1,0 +1,44 @@
+{
+ "name": "Projects: add an issue row",
+ "group": "projects",
+ "objective": "Append a new issue row to an issue table inside a project file (staged as a proposal).",
+ "params": {
+  "project": {
+   "label": "Project",
+   "hint": "its short name (slug)"
+  },
+  "file": {
+   "label": "File",
+   "hint": "path holding the issue table"
+  },
+  "columns": {
+   "label": "Columns (JSON object by header)",
+   "type": "object"
+  }
+ },
+ "steps": [
+  {
+   "id": "do",
+   "type": "project",
+   "needs": [
+    "project",
+    "file",
+    "columns"
+   ],
+   "gives": [
+    "result"
+   ],
+   "keep": true,
+   "config": {
+    "call": "issue_add",
+    "as": "agent:local",
+    "args": {
+     "project": "{project}",
+     "file": "{file}",
+     "columns": "{columns}"
+    },
+    "give": "result"
+   }
+  }
+ ]
+}

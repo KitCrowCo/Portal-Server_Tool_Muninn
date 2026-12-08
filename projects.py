@@ -311,6 +311,30 @@ def new(slug: str, name: str, about: str, owner: str, masks: dict = None, more: 
     _journal(d.name, op="new", file="_project.json", author=owner)
     return d.name
 
+def delete_project(slug: str, who: str) -> dict:
+    """Owner-only permanent deletion of a Muninn project folder."""
+    s = MN.slug(slug)
+    if not exists(s): raise FileNotFoundError(f"project {s!r} not found")
+    m = _meta(s)
+    if m.get("owner") and who != m["owner"]: raise PermissionError("only the project's owner deletes a project")
+    shutil.rmtree(_dir(s))
+    return {"deleted": s}
+
+def delete_file(slug: str, rel: str, who: str) -> dict:
+    """Owner-only deletion of one file in a project (previous copy backed up in .muninn/history/)."""
+    s = MN.slug(slug)
+    m = _meta(s)
+    if m.get("owner") and who != m["owner"]: raise PermissionError("only the project's owner deletes project files directly")
+    clean = _clean_rel(rel)
+    p = _path(s, clean)
+    if not p.exists(): raise FileNotFoundError(f"{clean} not found")
+    h = _dir(s) / ".muninn" / "history" / clean
+    h.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(p, h / f"{len(list(h.iterdir())) + 1}{p.suffix}")
+    p.unlink()
+    _journal(s, op="delete", file=clean, author=who)
+    return {"deleted": clean}
+
 def placed(slug: str, who) -> list:
     return [{"file": r, "to": r, "state": "missing" if not (PORTAL_DATA.parent / r).exists() else "same" if (PORTAL_DATA.parent / r).read_bytes() == _path(slug, r).read_bytes() else "differs"} for r in files(slug, who) if r.startswith("data/")]
 
@@ -347,3 +371,4 @@ def new_from(data: bytes, owner: str, slug: str = "") -> str:
 def import_apply(slug: str, data: bytes, who, only: list = None) -> list:
     with zipfile.ZipFile(io.BytesIO(data)) as z:
         return [{**r, **save(slug, r["file"], z.read(r["file"]).decode("utf-8"), who, "import")} for r in import_preview(slug, data, who) if r["state"] in ("new", "changed") and (only is None or r["file"] in only)]
+

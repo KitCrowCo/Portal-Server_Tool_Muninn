@@ -1,15 +1,29 @@
 {
  "name": "Projects: propose a new project",
  "group": "projects",
- "objective": "Propose creating a new top-level Muninn project owned by the user, with optional initial files.",
+ "objective": "Propose creating a new Muninn project (personal under _users/<owner>/projects/ by default, or common under _common/projects/), with optional initial files.",
  "params": {
   "project": {
    "label": "Project slug",
-   "hint": "short slug, e.g. projects"
+   "hint": "short slug, e.g. portal-server"
   },
   "name": {
    "label": "Display name",
-   "hint": "e.g. Projects"
+   "hint": "e.g. Portal Server"
+  },
+  "scope": {
+   "label": "Space",
+   "pick_from": [
+    [
+     "user",
+     "Personal (_users/<owner>/projects/)"
+    ],
+    [
+     "common",
+     "Common (_common/projects/)"
+    ]
+   ],
+   "default": "user"
   },
   "about": {
    "label": "About",
@@ -32,6 +46,7 @@
    "needs": [
     "project",
     "name",
+    "scope",
     "about",
     "files",
     "why"
@@ -46,6 +61,7 @@
     "args": {
      "project": "{project}",
      "name": "{name}",
+     "scope": "{scope}",
      "about": "{about}",
      "files": "{files}",
      "why": "{why}"

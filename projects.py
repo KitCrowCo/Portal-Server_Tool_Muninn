@@ -1,14 +1,14 @@
-"""tools/muninn/projects.py - projects shared by users (people and AIs alike): state, issues, decisions, goals and guides as plain files, read and changed through per-user masks.
+"""tools/muninn/projects.py - project file helpers and masks over Portal Server's user and common spaces.
 
-Storage paradigm (aligned with Portal Server data spaces):
-  - Personal user projects:  data/_users/<owner>/projects/<slug>/   (canonical ref: "<owner>/<slug>")
-  - Common / shared projects: data/_common/projects/<slug>/         (canonical ref: "common/<slug>")
-  - Legacy read fallback:    data/_tools/muninn/projects/<slug>/    (canonical ref: "legacy/<slug>"; migrate_legacy() moves cleanly)
-  - Operational staging log: data/_tools/muninn/_pending_projects.jsonl
-
-Each project folder holds:
-  _project.json   {"name", "about", "owner", "scope": "user" | "common", "statuses"?, "masks": {username: {"read": [globs], "write": [globs], "how": "direct" | "propose", "direct": [globs]}}}
-A user is a user: masks name any portal username directly (e.g. "tessa", "alice") as well as older "ai:<acct>" / "agent:<profile>" labels. Tool/pipeline runs never impersonate the project owner; they act strictly under their own account's mask, intersected with the starter's permissions."""
+Ownership & permission boundaries:
+  - Personal projects (data/_users/<owner>/projects/<slug>/, ref "<owner>/<slug>"):
+    Owned solely by <owner>. Opening a personal project as active focus in Collab grants read-only visibility to that Collab space's collaborator while focused. All changes by non-owners are proposed for owner acceptance (unless the owner explicitly adds direct globs in _project.json).
+  - Common projects (data/_common/projects/<slug>/, ref "common/<slug>"):
+    Owned by the portal admin (server owner); NOT owned by Muninn - any module may read/edit files here within the user's scope.
+    Default for human portal users: open read + direct edit/create/move/delete (restrictable by admin via masks).
+    Default for AI accounts: read + propose (requires admin approval; admin may open up to direct or revoke).
+  - Legacy read fallback: data/_tools/muninn/projects/<slug>/ (ref "legacy/<slug>"; migrate_legacy() moves cleanly).
+  - Operational staging log: data/_tools/muninn/_pending_projects.jsonl."""
 import io, re, json, time, shutil, fnmatch, zipfile
 from pathlib import Path
 from tools.muninn import muninn as MN
@@ -127,8 +127,74 @@ def _meta(slug: str, who=None) -> dict:
 
 def statuses(slug: str, who=None) -> list: return [str(x).lower() for x in _meta(slug, who).get("statuses") or []] or STATUSES
 
+# Live in-memory Collab focus read grants: (owner_user, face_id) -> {"acct": collaborator, "ref": canonical_ref}
+# Opening a personal project in a Collab space automatically grants read-only access to the collaborator while focused.
+COLLAB_FOCUS: dict = {}
+
+def set_collab_focus(owner: str, face_id: str, collaborator: str, ref: str = ""):
+    """Registers or clears ephemeral Collab-focus read visibility for `collaborator` on `owner`'s focused project."""
+    key = (_clean_user(owner), str(face_id or ""))
+    if not ref or not collaborator:
+        COLLAB_FOCUS.pop(key, None)
+        return
+    COLLAB_FOCUS[key] = {"acct": _clean_user(collaborator), "ref": _canon(ref, owner)}
+
+def has_collab_focus(slug: str, collaborator: str, who=None) -> bool:
+    """True if this project's owner currently has it loaded as active focus in Collab with `collaborator`."""
+    ref = _canon(slug, who)
+    m = _meta(ref, who)
+    u = _clean_user(collaborator)
+    owner = _clean_user(m.get("owner") or "")
+    if not (u and ref): return False
+    return any(v.get("ref") == ref and v.get("acct") == u and (not owner or k[0] == owner) for k, v in COLLAB_FOCUS.items())
+
+def _scope_svc() -> dict:
+    try: return (getattr(MN, "ENV", None) or {}).get("services", {}).get("scope") or {}
+    except Exception: return {}
+
+def _is_admin_user(who_str: str) -> bool:
+    s = str(who_str or "")
+    if not s or s.startswith(("ai:", "agent:")): return False
+    sc = _scope_svc()
+    if sc and "admin" in sc:
+        try: return bool(sc["admin"](s))
+        except Exception: pass
+    return False
+
+def _is_ai_user(who_str: str) -> bool:
+    s = str(who_str or "")
+    if s.startswith(("ai:", "agent:")): return True
+    u = _clean_user(s)
+    if not u: return False
+    sc = _scope_svc()
+    if sc and "kind" in sc:
+        try: return sc["kind"](u) == "ai"
+        except Exception: pass
+    return False
+
+def _scope_of(ref: str, m: dict = None) -> str:
+    if ref.startswith("common/"): return "common"
+    if ref.startswith("legacy/"): return "legacy"
+    return (m or {}).get("scope") or "user"
+
+def _is_governor(ref: str, m: dict, who_str: str) -> bool:
+    """Who governs a project (accepts proposals, manages masks, deletes project):
+    - Personal project: solely its owner (<user>).
+    - Common project: portal admin (server owner)."""
+    sc = _scope_of(ref, m)
+    if sc == "common":
+        return _is_admin_user(who_str) or (bool(m.get("owner")) and who_str == m["owner"]) or (not m.get("owner") and not _scope_svc())
+    return (not m.get("owner")) or (who_str == m["owner"])
+
+def _has_explicit_mask(m: dict, who: str) -> bool:
+    masks = m.get("masks") or {}
+    if who in masks: return True
+    if ":" not in who and f"ai:{who}" in masks: return True
+    if who.startswith("ai:") and who[3:] in masks: return True
+    return False
+
 def _mask_of(m: dict, who: str) -> dict:
-    """Looks up who's mask in _project.json: exact username first, then falls back between plain '<acct>' and 'ai:<acct>'."""
+    """Looks up who's explicit mask in _project.json: exact username first, then falls back between plain '<acct>' and 'ai:<acct>'."""
     masks = m.get("masks") or {}
     if who in masks: return masks[who]
     if ":" not in who and f"ai:{who}" in masks: return masks[f"ai:{who}"]
@@ -138,51 +204,65 @@ def _mask_of(m: dict, who: str) -> dict:
 MASK_PRESETS = {
     "none": None,
     "see": {"read": ["*"], "write": [], "how": "propose"},
-    "take part": {"read": ["*"], "write": ["*"], "how": "propose", "direct": ["LOG.md", "*/LOG.md", "*/*/LOG.md"]},
+    "take part": {"read": ["*"], "write": ["*"], "how": "propose"},
     "organize": {"read": ["*"], "write": ["*"], "how": "direct"},
 }
 
 def mask_level(slug: str, target_user: str, who=None) -> str:
-    """Returns a user's effective collaborator level ('owner' | 'none' | 'see' | 'take part' | 'organize' | 'custom') from _project.json."""
-    m = _meta(slug, who)
+    """Returns a user's effective collaborator level ('owner' | 'none' | 'see' | 'take part' | 'organize' | 'custom') from _project.json + space defaults."""
+    ref = _canon(slug, who)
+    m = _meta(ref, who)
+    sc = _scope_of(ref, m)
     u = _clean_user(target_user)
     if not u: return "none"
-    if m.get("owner") and u == m["owner"]: return "owner"
-    mk = _mask_of(m, u)
-    if not mk: return "none"
-    r, w, h = list(mk.get("read") or []), list(mk.get("write") or []), mk.get("how", "propose")
-    if r == ["*"] and not w: return "see"
-    if r == ["*"] and w == ["*"] and h == "direct": return "organize"
-    if r == ["*"] and w == ["*"] and h == "propose": return "take part"
-    return "custom"
+    if sc == "user" and m.get("owner") and u == m["owner"]: return "owner"
+    if sc == "common" and _is_admin_user(u): return "owner"
+    if _has_explicit_mask(m, u):
+        mk = _mask_of(m, u)
+        r, w, h = list(mk.get("read") or []), list(mk.get("write") or []), mk.get("how", "propose")
+        if not r and not w: return "none"
+        if r == ["*"] and not w: return "see"
+        if r == ["*"] and w == ["*"] and h == "direct": return "organize"
+        if r == ["*"] and w == ["*"] and h == "propose": return "take part"
+        return "custom"
+    # No explicit mask: apply space default
+    if sc == "common":
+        return "take part" if _is_ai_user(u) else "organize"
+    return "none"
 
 def set_mask(slug: str, target_user: str, level: str, who: str) -> dict:
-    """Owner-only update of any portal user's collaborator mask (pure user-to-user: works identically for people, secretaries/PAs, and AI accounts)."""
+    """Owner/admin update of any portal user's collaborator mask (pure user-to-user: identical for people, PAs, and AI accounts)."""
     ref, d = _resolve(slug, who)
     if not (d / "_project.json").exists(): raise FileNotFoundError(f"project {ref!r} not found")
     m = _meta(ref, who)
-    if m.get("owner") and who != m["owner"]: raise PermissionError("only the project's owner changes collaborator permissions")
+    sc = _scope_of(ref, m)
+    if not _is_governor(ref, m, who): raise PermissionError("only the project's owner (or portal admin for common projects) changes collaborator permissions")
     u = _clean_user(target_user)
     if not u: raise ValueError("collaborator username is required")
-    if m.get("owner") and u == m["owner"]: raise ValueError("cannot set a mask for the project's own owner")
+    if sc == "user" and m.get("owner") and u == m["owner"]: raise ValueError("cannot set a mask for the project's own owner")
     lvl = str(level or "none").strip().lower()
     if lvl == "custom": return {"slug": ref, "user": u, "level": mask_level(ref, u, who)}
     if lvl not in MASK_PRESETS: raise ValueError(f"level must be one of {', '.join(MASK_PRESETS)}")
     masks = dict(m.get("masks") or {})
-    # Normalize away legacy ai:<user> duplicate key when setting plain username
     masks.pop(f"ai:{u}", None)
-    if MASK_PRESETS[lvl] is None: masks.pop(u, None)
-    else: masks[u] = dict(MASK_PRESETS[lvl])
+    if lvl == "none":
+        if sc == "common":
+            # Common projects default open (humans) / read+propose (AI), so explicit revoke stores an empty deny mask
+            masks[u] = {"read": [], "write": [], "how": "propose"}
+        else:
+            masks.pop(u, None)
+    else:
+        masks[u] = dict(MASK_PRESETS[lvl])
     m["masks"] = masks
     _write(ref, "_project.json", json.dumps(m, indent=1, ensure_ascii=False), who, who=who)
     return {"slug": ref, "user": u, "level": lvl}
 
 def update_meta(slug: str, who: str, name: str = None, about: str = None) -> dict:
-    """Owner-only update of project display name and description in _project.json."""
+    """Owner/admin update of project display name and description in _project.json."""
     ref, d = _resolve(slug, who)
     if not (d / "_project.json").exists(): raise FileNotFoundError(f"project {ref!r} not found")
     m = _meta(ref, who)
-    if m.get("owner") and who != m["owner"]: raise PermissionError("only the project's owner changes project details")
+    if not _is_governor(ref, m, who): raise PermissionError("only the project's owner (or portal admin for common projects) changes project details")
     if name is not None and str(name).strip(): m["name"] = str(name).strip()
     if about is not None: m["about"] = str(about).strip()
     _write(ref, "_project.json", json.dumps(m, indent=1, ensure_ascii=False), who, who=who)
@@ -194,14 +274,43 @@ def exists(slug: str, who=None) -> bool:
 def _may(slug: str, who, what: str, rel: str) -> bool:
     if isinstance(who, tuple): return all(_may(slug, w, what, rel) for w in who)
     if not exists(slug, who): return False
-    m = _meta(slug, who)
+    ref = _canon(slug, who)
+    m = _meta(ref, who)
+    sc = _scope_of(ref, m)
+    if sc == "common":
+        if _is_admin_user(who): return True
+        if rel == "_project.json": return what == "read"
+        if _has_explicit_mask(m, who):
+            return any(fnmatch.fnmatch(rel, g) for g in (_mask_of(m, who).get(what) or []))
+        if "*" in (m.get("masks") or {}):
+            return any(fnmatch.fnmatch(rel, g) for g in (m["masks"]["*"].get(what) or []))
+        # Common defaults: humans open for read/write; AI read + propose (governed by how())
+        return True
+    # Personal / legacy project: owned solely by m["owner"]
     if not m.get("owner") or who == m["owner"]: return True
-    return any(fnmatch.fnmatch(rel, g) for g in (_mask_of(m, who).get(what) or []))
+    if _has_explicit_mask(m, who) and any(fnmatch.fnmatch(rel, g) for g in (_mask_of(m, who).get(what) or [])):
+        return True
+    if what == "read" and rel != "_project.json" and has_collab_focus(ref, who, who=who):
+        return True
+    return False
 
 def how(slug: str, who, rel: str = "") -> str:
     if isinstance(who, tuple): return "direct" if all(how(slug, w, rel) == "direct" for w in who) else "propose"
     if not exists(slug, who): return "propose"
-    m = _meta(slug, who)
+    ref = _canon(slug, who)
+    m = _meta(ref, who)
+    sc = _scope_of(ref, m)
+    if sc == "common":
+        if _is_admin_user(who): return "direct"
+        if _has_explicit_mask(m, who):
+            mk = _mask_of(m, who)
+            return "direct" if mk.get("how") == "direct" or (rel and any(fnmatch.fnmatch(rel, g) for g in mk.get("direct") or [])) else "propose"
+        if "*" in (m.get("masks") or {}):
+            mk = m["masks"]["*"]
+            return "direct" if mk.get("how") == "direct" or (rel and any(fnmatch.fnmatch(rel, g) for g in mk.get("direct") or [])) else "propose"
+        # Common defaults: human users direct edit; AI accounts propose (requires admin approval unless opened up)
+        return "propose" if _is_ai_user(who) else "direct"
+    # Personal / legacy project: owner writes directly; non-owners propose for owner acceptance (unless explicit direct glob)
     if not m.get("owner") or who == m["owner"]: return "direct"
     mask = _mask_of(m, who)
     return "direct" if mask.get("how") == "direct" or (rel and any(fnmatch.fnmatch(rel, g) for g in mask.get("direct") or [])) else "propose"
@@ -212,19 +321,31 @@ def _guard_actor(slug: str, actor: str, who=None):
     if slug and exists(slug, who) and (owner := _meta(slug, who).get("owner")) and actor == owner:
         raise PermissionError(f"a project tool run cannot act as the project owner ({owner}); act as the assistant's own portal account")
 
+def _can_see_project(ref: str, scope: str, who) -> bool:
+    if isinstance(who, tuple): return all(_can_see_project(ref, scope, w) for w in who)
+    m = _meta(ref, who)
+    if scope == "common":
+        if _is_admin_user(who): return True
+        if _has_explicit_mask(m, who): return bool(_mask_of(m, who).get("read"))
+        return True
+    if not m.get("owner") or who == m["owner"]: return True
+    if _has_explicit_mask(m, who) and bool(_mask_of(m, who).get("read")): return True
+    return has_collab_focus(ref, who, who=who)
+
 def projects(who) -> list:
     out = []
     for ref, scope, d in _all_project_dirs():
-        if seen := files(ref, who):
-            m = _meta(ref, who)
-            out.append({
-                "slug": ref,
-                "leaf": d.name,
-                "scope": scope,
-                "path": _rel_data_path(d),
-                **{k: m.get(k, "") for k in ("name", "about", "owner")},
-                "files": len(seen),
-            })
+        if not _can_see_project(ref, scope, who): continue
+        seen = files(ref, who)
+        m = _meta(ref, who)
+        out.append({
+            "slug": ref,
+            "leaf": d.name,
+            "scope": scope,
+            "path": _rel_data_path(d),
+            **{k: m.get(k, "") for k in ("name", "about", "owner")},
+            "files": len(seen),
+        })
     return out
 
 def files(slug: str, who) -> list:
@@ -296,7 +417,7 @@ def propose_new(slug: str, name: str, about: str, who, why: str = "", init_files
     ref = f"common/{leaf}" if eff_scope == "common" else f"{_clean_user(target_owner)}/{leaf}"
     if exists(ref, who): raise FileExistsError(f"project {ref!r} already exists - use project_propose to propose files inside it")
     actor_key = actor[3:] if actor.startswith("ai:") else actor
-    masks = {actor_key: {"read": ["*"], "write": ["*"], "how": "propose", "direct": ["LOG.md", "*/LOG.md", "*/*/LOG.md"]}}
+    masks = {actor_key: {"read": ["*"], "write": ["*"], "how": "propose"}}
     cleaned = {_clean_rel(k): str(v) for k, v in (init_files or {}).items()}
     earlier = [r for r in pending_projects("", "pending") if r["slug"] in (ref, leaf) and r["by"] == _name(who)]
     merged_files = {**(earlier[-1].get("files") or {}), **cleaned} if earlier else cleaned
@@ -317,7 +438,10 @@ def answer_new(pid: str, accept: bool, who: str) -> dict:
     """Owner accepts or declines a staged new-project creation proposal (atomically creates _project.json + all bundled initial files in _users/<owner>/projects/ or _common/projects/)."""
     r = next((x for x in pending_projects("", "") if x["id"] == pid), None)
     if not r: raise KeyError(f"no pending project proposal {pid}")
-    if r.get("owner") and who != r["owner"]: raise PermissionError("only the project's owner answers project creation proposals")
+    scope_chk = r.get("scope") or ("common" if str(r["slug"]).startswith("common/") else "user")
+    if scope_chk == "common":
+        if not _is_admin_user(who) and (r.get("owner") and who != r["owner"]): raise PermissionError("only a portal admin approves new common-space projects")
+    elif r.get("owner") and who != r["owner"]: raise PermissionError("only the project's owner answers project creation proposals")
     created_ref = r["slug"]
     scope = r.get("scope") or ("common" if str(r["slug"]).startswith("common/") else "user")
     if accept:
@@ -372,7 +496,8 @@ def proposals(slug: str, status: str = "pending", who=None) -> list:
 
 def answer(slug: str, pid: str, accept: bool, who: str) -> dict:
     ref, d = _resolve(slug, who)
-    if who != _meta(ref, who).get("owner", who): raise PermissionError("only the project's owner answers proposals")
+    m = _meta(ref, who)
+    if not _is_governor(ref, m, who): raise PermissionError("only the project's owner (or portal admin for common projects) answers proposals")
     r = next(x for x in proposals(ref, "", who=who) if x["id"] == pid)
     if accept: _write(ref, r["file"], r["text"], f"""{r["by"]} (accepted by {who})""", who=who)
     with open(d / ".muninn" / "proposals.jsonl", "a", encoding="utf-8") as f: f.write(json.dumps({**r, "status": "accepted" if accept else "declined", "answered": MN._now()}, ensure_ascii=False) + "\n")
@@ -527,13 +652,13 @@ def new(slug: str, name: str, about: str, owner: str, masks: dict = None, more: 
     if not leaf: raise ValueError("project slug or name is required")
     eff_scope = "common" if (str(scope or "").strip().lower() == "common" or ns == "common" or not owner) else "user"
     if eff_scope == "common":
-        ref, d = f"common/{leaf}", COMMON_ROOT / leaf
+        ref, d, rec_owner = f"common/{leaf}", COMMON_ROOT / leaf, ""
     else:
         u = _clean_user(owner)
-        ref, d = f"{u}/{leaf}", _user_projects_dir(u) / leaf
+        ref, d, rec_owner = f"{u}/{leaf}", _user_projects_dir(u) / leaf, owner
     if d.exists(): raise FileExistsError(f"a project {ref} exists already")
     d.mkdir(parents=True)
-    (d / "_project.json").write_text(json.dumps({**(more or {}), "name": name or leaf, "about": about, "owner": owner, "scope": eff_scope, "masks": masks or {}}, indent=1, ensure_ascii=False))
+    (d / "_project.json").write_text(json.dumps({**(more or {}), "name": name or leaf, "about": about, "owner": rec_owner, "scope": eff_scope, "masks": masks or {}}, indent=1, ensure_ascii=False))
     _journal(ref, owner, op="new", file="_project.json", author=owner)
     return ref
 
@@ -561,7 +686,7 @@ def delete_project(slug: str, who: str) -> dict:
     ref, d = _resolve(slug, who)
     if not (d / "_project.json").exists(): raise FileNotFoundError(f"project {ref!r} not found")
     m = _meta(ref, who)
-    if m.get("owner") and who != m["owner"]: raise PermissionError("only the project's owner deletes a project")
+    if not _is_governor(ref, m, who): raise PermissionError("only the project's owner (or portal admin for common projects) deletes a project")
     shutil.rmtree(d)
     return {"deleted": ref}
 
@@ -569,7 +694,8 @@ def delete_file(slug: str, rel: str, who: str) -> dict:
     """Owner-only deletion of one file in a project (previous copy backed up in .muninn/history/)."""
     ref, d = _resolve(slug, who)
     m = _meta(ref, who)
-    if m.get("owner") and who != m["owner"]: raise PermissionError("only the project's owner deletes project files directly")
+    can_del = _is_governor(ref, m, who) or (_scope_of(ref, m) == "common" and _may(ref, who, "write", rel) and how(ref, who, rel) == "direct")
+    if not can_del: raise PermissionError("only the project's owner (or users with direct edit access on common projects) deletes files directly")
     clean = _clean_rel(rel)
     p = _path(ref, clean, who)
     if not p.exists(): raise FileNotFoundError(f"{clean} not found")

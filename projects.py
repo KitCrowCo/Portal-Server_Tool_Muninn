@@ -135,6 +135,59 @@ def _mask_of(m: dict, who: str) -> dict:
     if who.startswith("ai:") and who[3:] in masks: return masks[who[3:]]
     return {}
 
+MASK_PRESETS = {
+    "none": None,
+    "see": {"read": ["*"], "write": [], "how": "propose"},
+    "take part": {"read": ["*"], "write": ["*"], "how": "propose", "direct": ["LOG.md", "*/LOG.md", "*/*/LOG.md"]},
+    "organize": {"read": ["*"], "write": ["*"], "how": "direct"},
+}
+
+def mask_level(slug: str, target_user: str, who=None) -> str:
+    """Returns a user's effective collaborator level ('owner' | 'none' | 'see' | 'take part' | 'organize' | 'custom') from _project.json."""
+    m = _meta(slug, who)
+    u = _clean_user(target_user)
+    if not u: return "none"
+    if m.get("owner") and u == m["owner"]: return "owner"
+    mk = _mask_of(m, u)
+    if not mk: return "none"
+    r, w, h = list(mk.get("read") or []), list(mk.get("write") or []), mk.get("how", "propose")
+    if r == ["*"] and not w: return "see"
+    if r == ["*"] and w == ["*"] and h == "direct": return "organize"
+    if r == ["*"] and w == ["*"] and h == "propose": return "take part"
+    return "custom"
+
+def set_mask(slug: str, target_user: str, level: str, who: str) -> dict:
+    """Owner-only update of any portal user's collaborator mask (pure user-to-user: works identically for people, secretaries/PAs, and AI accounts)."""
+    ref, d = _resolve(slug, who)
+    if not (d / "_project.json").exists(): raise FileNotFoundError(f"project {ref!r} not found")
+    m = _meta(ref, who)
+    if m.get("owner") and who != m["owner"]: raise PermissionError("only the project's owner changes collaborator permissions")
+    u = _clean_user(target_user)
+    if not u: raise ValueError("collaborator username is required")
+    if m.get("owner") and u == m["owner"]: raise ValueError("cannot set a mask for the project's own owner")
+    lvl = str(level or "none").strip().lower()
+    if lvl == "custom": return {"slug": ref, "user": u, "level": mask_level(ref, u, who)}
+    if lvl not in MASK_PRESETS: raise ValueError(f"level must be one of {', '.join(MASK_PRESETS)}")
+    masks = dict(m.get("masks") or {})
+    # Normalize away legacy ai:<user> duplicate key when setting plain username
+    masks.pop(f"ai:{u}", None)
+    if MASK_PRESETS[lvl] is None: masks.pop(u, None)
+    else: masks[u] = dict(MASK_PRESETS[lvl])
+    m["masks"] = masks
+    _write(ref, "_project.json", json.dumps(m, indent=1, ensure_ascii=False), who, who=who)
+    return {"slug": ref, "user": u, "level": lvl}
+
+def update_meta(slug: str, who: str, name: str = None, about: str = None) -> dict:
+    """Owner-only update of project display name and description in _project.json."""
+    ref, d = _resolve(slug, who)
+    if not (d / "_project.json").exists(): raise FileNotFoundError(f"project {ref!r} not found")
+    m = _meta(ref, who)
+    if m.get("owner") and who != m["owner"]: raise PermissionError("only the project's owner changes project details")
+    if name is not None and str(name).strip(): m["name"] = str(name).strip()
+    if about is not None: m["about"] = str(about).strip()
+    _write(ref, "_project.json", json.dumps(m, indent=1, ensure_ascii=False), who, who=who)
+    return m
+
 def exists(slug: str, who=None) -> bool:
     return (_dir(slug, who) / "_project.json").exists()
 

@@ -2,6 +2,7 @@
 """
 Muninn - memory service. Per login: a raw capture pile (L0, append-only), curated thread pages (L1, Markdown), and a journal of every write.
 Other tools and modules call capture() / entries() / threads() / page() / save_page() / search(); the Muninn module is the UI over the same functions.
+There is no AI in here. Whoever helps with a person's notes - someone else or an AI - only proposes, under a name of its own (suggest, card_propose, pad_propose, moot_propose, signal_set), and the person answers.
 Storage: data/_tools/muninn/users/<username>/
   inbox.jsonl    L0 - one capture per line; rewritten only when you destroy, seal or restore captures (life cycle)
   edits.jsonl    later changes to captures (thread links; next steps added, done, pinned, dated, parked), folded in when read - the captures themselves stay as written
@@ -9,17 +10,16 @@ Storage: data/_tools/muninn/users/<username>/
   pages/.history/<slug>/   every earlier version of a page
   pads/<id>.txt  scratch pads - free text with no syntax and no structure, kept until their content has been moved somewhere or is known not to be needed
   pads/<id>.json           pad title, status (open / closed = in the pile), version, last editor
-  pads/<id>.notes.jsonl    notes about the pad (yours or the assistant's) and proposals to move, delete or reduce a block of it, with your answers
+  pads/<id>.notes.jsonl    notes about the pad (yours or a helper's) and proposals to move, delete or reduce a block of it, with your answers
   pads/.history/<id>/      earlier versions of each pad (before every proposal applied, and at most every 10 minutes while typing)
-  suggestions.jsonl        what the assistant suggests for a capture (a thread, a next step), and your answers
-  cards.jsonl              updated thread cards the assistant proposes, and your answers
-  signals.jsonl            how much a next step matters (high / some / low, why, can it be done now) - the assistant's judgement, and your corrections, which win
+  suggestions.jsonl        what a helper suggests for a capture (a thread, a next step), and your answers
+  cards.jsonl              updated thread cards a helper proposes, and your answers
+  signals.jsonl            how much a next step matters (high / some / low, why, can it be done now) - a helper's judgement, and your corrections, which win
   state.json     small per-person state (last visit, for the "since you were here" line)
-  huginn_charter.md / huginn_state.json / huginn_log.jsonl - what the assistant may do, what it has already reviewed, and everything it did (huginn.py)
   archive/<time>.sealed    sealed archives: captures and pads encrypted with a key from your passphrase (never stored); only the date and counts are readable without it
   journal.jsonl  id, layer, operation, author, time for every write (no content) - what the reconciler and later layers build on; lines about destroyed or sealed items keep only id, time and how they left
 Capture syntax (all optional): #thread anywhere; a line starting with > is a next step, ? an open question, tried: / nope: something attempted and not liked. Leading #tags do not count as the line start, and " | " starts a new part within a line ("fix sync #finance | > test the window").
-A line starting with @name is a command for the module that offers it ("@finance gas 40", "@agent ..."): it is stored as written and runs only when the person taps Run (Today, or the bridge's note after saving).
+A line starting with @name is a command for the module that offers it ("@finance gas 40"): it is stored as written and runs only when the person taps Run (Today, or the bridge's note after saving).
 """
 import re, json, time, base64, hashlib, secrets, threading
 from html import escape
@@ -171,7 +171,7 @@ LEVELS = ("high", "some", "low")
 def skey(e: dict, i: int) -> str: return f"""{e["id"]}:{i}"""
 
 def signals(user: str) -> dict:
-    """key ("entry:index") -> the latest judgement; a correction by the person outranks any later judgement by the assistant."""
+    """key ("entry:index") -> the latest judgement; a correction by the person outranks any later judgement by a helper."""
     out = {}
     for r in _jsonl(_udir(user) / "signals.jsonl"):
         if r["author"] == "user" or out.get(r["key"], {}).get("author") != "user": out[r["key"]] = r
@@ -216,8 +216,8 @@ def today(user: str, mark_visit: bool = True) -> dict:
 
 # --- Suggestions for captures (a thread, a next step) ---
 
-def suggest(user: str, entry_id: str, thread: str = "", next_step: str = "", reason: str = "", author: str = "huginn") -> dict:
-    """What the assistant thinks a capture is missing: the thread it belongs to, and/or the next step it implies. Applied only when accepted."""
+def suggest(user: str, entry_id: str, thread: str = "", next_step: str = "", reason: str = "", *, author: str) -> dict:
+    """What a helper thinks a capture is missing: the thread it belongs to, and/or the next step it implies. Applied only when accepted."""
     r = {"id": _new_id(), "t": _now(), "kind": "suggestion", "entry": entry_id, "thread": slug(thread) if str(thread).strip() else "", "next": str(next_step).strip(), "reason": reason, "author": author, "status": "pending"}
     _append(_udir(user) / "suggestions.jsonl", r)
     return r
@@ -310,9 +310,9 @@ def save_page(user: str, s: str, body: str, title: str = "", author: str = "user
         _write_page(user, s, {**cur["meta"], "title": title.strip() or cur["title"], "updated": _now()}, body)
         _journal(user, "page_save", slug(s), "L1", author)
 
-# --- L1: card proposals (the assistant's updated card for a thread, applied only when accepted) ---
+# --- L1: card proposals (an updated card for a thread, applied only when accepted) ---
 
-def card_propose(user: str, s: str, body: str, reason: str = "", author: str = "huginn", sources: list = None) -> dict:
+def card_propose(user: str, s: str, body: str, reason: str = "", sources: list = None, *, author: str) -> dict:
     """base = the card's last save time when proposed: a card saved after that makes the proposal stale instead of overwriting the newer card. sources = the captures the card folds in."""
     r = {"id": _new_id(), "t": _now(), "kind": "proposal", "slug": slug(s), "base": page(user, s)["meta"].get("updated", ""), "body": body.strip(), "reason": reason, "author": author, "status": "pending", "sources": list(sources or [])}
     _append(_udir(user) / "cards.jsonl", r)
@@ -328,7 +328,7 @@ def card_props(user: str, s: str = "", status: str = "pending") -> list:
 
 def card_answer(user: str, prop_id: str, accept: bool, reply: str = "", body: str = None, title: str = "", author: str = "user") -> str:
     """Accept saves the proposed card (or the person's edited version of it and title; the page history keeps the one before) and marks the captures it folded in as absorbed - those without an open next step;
-    decline keeps a reply the assistant reads next time."""
+    decline keeps a reply whoever proposed it can read."""
     p = next((r for r in card_props(user) if r["id"] == prop_id), None)
     if not p: raise ValueError("no pending card proposal with that id")
     with _LOCKS[user]:
@@ -443,12 +443,12 @@ def pad_notes(user: str, pid: str) -> list:
     return out
 
 def pad_note(user: str, pid: str, text: str, author: str = "user") -> dict:
-    """Context about a pad - from you (what a block is for, why it stays) or from the assistant (what it moved where, what it is unsure of)."""
+    """Context about a pad - from you (what a block is for, why it stays) or from a helper (what it moved where, what it is unsure of)."""
     r = {"id": _new_id(), "t": _now(), "kind": "note", "author": author, "text": text.strip()}
     _append(_pad_p(user, pid, ".notes.jsonl"), r)
     return r
 
-def pad_propose(user: str, pid: str, action: str, block: str, target: str = "", replacement: str = "", reason: str = "", author: str = "huginn") -> dict:
+def pad_propose(user: str, pid: str, action: str, block: str, target: str = "", replacement: str = "", reason: str = "", *, author: str) -> dict:
     """A proposed change to one block of a pad, applied only when accepted:
     move - the block becomes a capture on thread `target` and leaves the pad; delete - the block leaves the pad;
     reduce - the block is replaced by `replacement` (the original goes to thread `target` as a capture when one is given);
@@ -459,7 +459,7 @@ def pad_propose(user: str, pid: str, action: str, block: str, target: str = "", 
     return r
 
 def pad_answer(user: str, pid: str, prop_id: str, accept: bool, reply: str = "", author: str = "user", deliver=None) -> str:
-    """Accept (apply the change - the pad's history keeps the version before it) or decline with a reply the assistant reads next time.
+    """Accept (apply the change - the pad's history keeps the version before it) or decline with a reply whoever proposed it can read.
     A block that no longer appears exactly once in the pad is not applied; the proposal is marked stale.
     deliver(proposal) puts a wiki block in its place before the pad changes; when it raises, nothing changes and the proposal stays pending."""
     p = next((r for r in pad_notes(user, pid) if r["id"] == prop_id and r["kind"] == "proposal"), None)
@@ -483,8 +483,8 @@ def pad_answer(user: str, pid: str, prop_id: str, accept: bool, reply: str = "",
 # Nothing leaves without the person choosing it. Destroyed means gone from the live notes: its journal lines keep only id, time and how it left. Sealed means encrypted with a key derived from
 # a passphrase the person types (scrypt, AES-256-GCM); the passphrase is never stored, so without it nobody can read the archive - this server included. Backups keep their copies until they rotate out.
 
-def moot_propose(user: str, entry_id: str, why: str, author: str = "huginn") -> dict:
-    """The assistant thinks a capture no longer matters (an event passed, a bill paid, a decision superseded) and says why. It is listed in Reduce; nothing leaves until the person destroys or seals it there."""
+def moot_propose(user: str, entry_id: str, why: str, *, author: str) -> dict:
+    """A helper thinks a capture no longer matters (an event passed, a bill paid, a decision superseded) and says why. It is listed in Reduce; nothing leaves until the person destroys or seals it there."""
     r = {"id": _new_id(), "t": _now(), "kind": "moot", "entry": entry_id, "why": str(why).strip()[:200], "author": author, "status": "pending"}
     _append(_udir(user) / "suggestions.jsonl", r)
     return r
@@ -498,17 +498,17 @@ def moots(user: str, status: str = "pending") -> list:
     return [r for r in by_id.values() if not status or r["status"] == status]
 
 def keep_moot(user: str, mid: str, reply: str = "", author: str = "user"):
-    """Not moot after all: the capture stays; the reply is read by the assistant on later passes."""
+    """Not moot after all: the capture stays; the reply is there for whoever proposed it."""
     _append(_udir(user) / "suggestions.jsonl", {"id": _new_id(), "t": _now(), "kind": "answer", "to": mid, "status": "kept", "reply": str(reply).strip()[:300], "author": author})
 
 def reduction(user: str, grace_days: int = 30, moot_days: int = 90) -> dict:
-    """What could leave the live notes: captures the assistant thinks no longer matter (with its why); captures absorbed into a card at least grace_days ago; captures that look moot after moot_days
+    """What could leave the live notes: captures a helper thinks no longer matter (with the why); captures absorbed into a card at least grace_days ago; captures that look moot after moot_days
     (every next step closed, or loose: no thread and nothing to do); pads in the Pile that are empty or untouched for moot_days. A capture is listed once, in the first list that has it."""
     now = datetime.now()
     old = lambda t, days: bool(t) and (now - datetime.fromisoformat(t)).days >= days
     es = entries(user)
     by = {e["id"]: e for e in es}
-    proposed = [{**by[m["entry"]], "why": m["why"], "mid": m["id"]} for m in moots(user) if m["entry"] in by]
+    proposed = [{**by[m["entry"]], "why": m["why"], "by": m["author"], "mid": m["id"]} for m in moots(user) if m["entry"] in by]
     seen = {e["id"] for e in proposed}
     absorbed = [e for e in es if old(e["absorbed"], grace_days) and e["id"] not in seen]
     closed = lambda e: len(e["done"]) == len(e["next"])
@@ -727,5 +727,4 @@ async def share_route(request: Request, title: str = Form(""), text: str = Form(
     e = capture(request.state.user.username, "\n".join(x for x in (title, text, url) if x.strip()), source="share", refs=[url] if url.strip() else None)
     return HTMLResponse(f"""<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="refresh" content="2;url=/"><body style="font-family:sans-serif;background:#020408;color:#ddd;padding:2rem">{_saved_note(e)} - back to the portal in a moment. <a href="/" style="color:#00d4ff">Go now</a></body>""")
 
-from tools.muninn import huginn   # the assistant (Huginn) works through the functions above; imported last because it imports this module
 from tools.muninn import projects   # shared projects (state, issues, decisions as files, read through masks)

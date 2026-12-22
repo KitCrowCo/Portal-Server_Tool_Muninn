@@ -2,7 +2,7 @@
  "name": "Project helper",
  "pipeline": "agent_turn",
  "faces": [
-  "tessa"
+  "assistant"
  ],
  "about": "A local model working on the shared projects it may see (Muninn), as agent:local: it reads state, issues and files, and proposes changes the owner accepts or declines.",
  "inputs": {

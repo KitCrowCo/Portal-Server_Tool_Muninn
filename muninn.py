@@ -2,7 +2,7 @@
 """
 Muninn - memory service. Per login: a raw capture pile (L0, append-only), curated thread pages (L1, Markdown), and a journal of every write.
 Other tools and modules call capture() / entries() / threads() / page() / save_page() / search(); the Muninn module is the UI over the same functions.
-There is no AI in here. Whoever helps with a person's notes - someone else or an AI - only proposes, under a name of its own (suggest, card_propose, pad_propose, moot_propose, signal_set), and the person answers.
+There is no AI in here. Someone else, a person or an AI, helps with a person's notes only through huginn.py: the person opens it for them, says how much they see and what they may do or propose, and everything carries the helper's name.
 Storage: data/_tools/muninn/users/<username>/
   inbox.jsonl    L0 - one capture per line; rewritten only when you destroy, seal or restore captures (life cycle)
   edits.jsonl    later changes to captures (thread links; next steps added, done, pinned, dated, parked), folded in when read - the captures themselves stay as written
@@ -17,6 +17,7 @@ Storage: data/_tools/muninn/users/<username>/
   signals.jsonl            how much a next step matters (high / some / low, why, can it be done now) - a helper's judgement, and your corrections, which win
   state.json     small per-person state (last visit, for the "since you were here" line)
   archive/<time>.sealed    sealed archives: captures and pads encrypted with a key from your passphrase (never stored); only the date and counts are readable without it
+  helpers.json, helpers_log.jsonl   who may help with these notes and how far, and what each did (huginn.py)
   journal.jsonl  id, layer, operation, author, time for every write (no content) - what the reconciler and later layers build on; lines about destroyed or sealed items keep only id, time and how they left
 Capture syntax (all optional): #thread anywhere; a line starting with > is a next step, ? an open question, tried: / nope: something attempted and not liked. Leading #tags do not count as the line start, and " | " starts a new part within a line ("fix sync #finance | > test the window").
 A line starting with @name is a command for the module that offers it ("@finance gas 40"): it is stored as written and runs only when the person taps Run (Today, or the bridge's note after saving).
@@ -52,6 +53,7 @@ def _to_aviary() -> bool:
         av.types["project"] = projects.step
         av.lib.shipped.append(Path(__file__).parent / "library")
         ENV["tools"]["aviary"].agent_loop.register_toolset("projects", projects.ProjectTools, lambda cfg: cfg.get("projects"))   # the agent loop's own tools over projects (config "projects": true or [slugs])
+        ENV["tools"]["aviary"].agent_loop.register_toolset("notes", huginn.NoteTools, huginn.NoteTools.open_for)   # on notes somebody asked the acting account to help with
     return bool(av)
 
 async def _to_aviary_later(): _to_aviary()
@@ -222,6 +224,19 @@ def suggest(user: str, entry_id: str, thread: str = "", next_step: str = "", rea
     _append(_udir(user) / "suggestions.jsonl", r)
     return r
 
+STEP_OPS = {"date": "next_due", "park": "next_park", "done": "next_done"}
+
+def step_do(user: str, entry_id: str, act: str, index: int, value: str = "", author: str = "user"):
+    """date (value YYYY-MM-DD), park (until value) or done, for one next step."""
+    edit(user, entry_id, STEP_OPS[act], author=author, index=index, **({"due": value} if act == "date" else {"until": value} if act == "park" else {}))
+
+def step_propose(user: str, entry_id: str, act: str, index: int, value: str = "", reason: str = "", *, author: str) -> dict:
+    """The same as a suggestion, applied only when accepted."""
+    if act not in STEP_OPS: raise ValueError(f"unknown change {act}")
+    r = {"id": _new_id(), "t": _now(), "kind": "suggestion", "entry": entry_id, "thread": "", "next": "", "step": {"act": act, "index": index, "value": value}, "reason": reason, "author": author, "status": "pending"}
+    _append(_udir(user) / "suggestions.jsonl", r)
+    return r
+
 def suggestions(user: str, status: str = "pending") -> list:
     """Suggestions with their answers folded in, oldest first; status narrows (pending / accepted / declined, "" = all)."""
     by_id = {}
@@ -230,13 +245,16 @@ def suggestions(user: str, status: str = "pending") -> list:
         elif r["kind"] == "suggestion": by_id[r["id"]] = {"next": "", **r}
     return [r for r in by_id.values() if not status or r["status"] == status]
 
-def answer_suggestion(user: str, sid: str, accept: bool, thread: str = None, next_step: str = None, author: str = "user"):
-    """Accept applies the suggestion - with the thread or next-step text as the person edited it (blank = leave that part out); decline records the answer."""
+def answer_suggestion(user: str, sid: str, accept: bool, thread: str = None, next_step: str = None, value: str = None, author: str = "user"):
+    """Accept applies the suggestion - with the thread, next-step text or date as the person edited it (blank = leave that part out); decline records the answer. A next step without a note of its own becomes one on its thread."""
     s = next((r for r in suggestions(user) if r["id"] == sid), None)
     if not s: raise ValueError("no pending suggestion with that id")
     thread, next_step = (s["thread"] if thread is None else thread.strip()), (s["next"] if next_step is None else next_step.strip())
-    if accept and thread: edit(user, s["entry"], "thread_add", author=author, thread=thread)
-    if accept and next_step: edit(user, s["entry"], "next_add", author=author, text=next_step)
+    if accept and s.get("step"): step_do(user, s["entry"], s["step"]["act"], s["step"]["index"], s["step"]["value"] if value is None else value, author=author)
+    elif accept and not s["entry"]:
+        if next_step: capture(user, f"> {next_step}", source="helper", threads=[thread] if thread else [], author=s["author"])
+    elif accept and thread: edit(user, s["entry"], "thread_add", author=author, thread=thread)
+    if accept and next_step and s["entry"]: edit(user, s["entry"], "next_add", author=author, text=next_step)
     _append(_udir(user) / "suggestions.jsonl", {"id": _new_id(), "t": _now(), "kind": "answer", "to": sid, "status": "accepted" if accept else "declined", "author": author})
 
 # --- Commands: "@finance gas 40" - a capture line for another module, run by that module after one tap (never on capture) ---
@@ -728,3 +746,4 @@ async def share_route(request: Request, title: str = Form(""), text: str = Form(
     return HTMLResponse(f"""<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="refresh" content="2;url=/"><body style="font-family:sans-serif;background:#020408;color:#ddd;padding:2rem">{_saved_note(e)} - back to the portal in a moment. <a href="/" style="color:#00d4ff">Go now</a></body>""")
 
 from tools.muninn import projects   # shared projects (state, issues, decisions as files, read through masks)
+from tools.muninn import huginn   # who may help with a person's notes, and how far
